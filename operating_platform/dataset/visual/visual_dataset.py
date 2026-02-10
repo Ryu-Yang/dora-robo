@@ -69,8 +69,24 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
-import rerun as rr
 import torch
+
+# Lazy import rerun - only needed when visualize_dataset is called
+rr = None
+
+
+def _ensure_rerun_imported():
+    """Lazily import rerun when needed."""
+    global rr
+    if rr is None:
+        try:
+            import rerun as _rr
+            rr = _rr
+        except ImportError as e:
+            raise ImportError(
+                "rerun is required for dataset visualization. "
+                "Install it with: pip install rerun-sdk"
+            ) from e
 import torch.utils.data
 import tqdm
 import threading
@@ -115,6 +131,9 @@ def visualize_dataset(
     run_duration: float = 0.0,
     stop_event: Event | None = None,
 ) -> Path | None:
+    # Lazy import rerun when this function is called
+    _ensure_rerun_imported()
+
     if save:
         assert output_dir is not None, (
             "Set an output directory where to write .rrd files with `--output-dir path/to/directory`."
@@ -159,10 +178,10 @@ def visualize_dataset(
                 # display each camera image
                 for key in dataset.meta.camera_keys:
                     # TODO(rcadene): add `.compress()`? is it lossless?
-                    # rr.log(key, rr.Image(to_hwc_uint8_numpy(batch[key][i])))
+                    
                     if len(dataset.meta.video_keys)>0:
-                        # dataset.meta.video_path
-                        pass
+                        rr.log(key, rr.Image(to_hwc_uint8_numpy(batch[key][i])))
+                        # pass
                     elif len(dataset.meta.image_keys)>0:
                         img_path = dataset.root / dataset.meta.get_image_file_path(img_key=key, ep_index=episode_index, frame_index=batch["frame_index"][i])
                         # 1. 验证路径是否存在

@@ -9,17 +9,22 @@ from operating_platform.robot.robots.utils import Robot, busy_wait, safe_disconn
 
 from operating_platform.dataset.dorobot_dataset import *
 from operating_platform.core.daemon import Daemon
+from operating_platform.core.async_episode_saver import AsyncEpisodeSaver, EpisodeMetadata
 import draccus
 from operating_platform.utils import parser
 from operating_platform.utils.utils import has_method, init_logging, log_say, get_current_git_branch, git_branch_log, get_container_ip_from_hosts
 
 from operating_platform.utils.constants import DOROBOT_DATASET
 from operating_platform.utils.data_file import (
-    get_data_duration, 
+    get_data_duration,
     get_data_size ,
     update_dataid_json,
     update_common_record_json,
     delete_dataid_json
+)
+from operating_platform.utils.dataset import (
+    build_dataset_frame,
+    hw_to_dataset_features,
 )
 
 
@@ -98,6 +103,23 @@ class RecordConfig():
     # Resume recording on an existing dataset.
     resume: bool = False
 
+    # NEW: Async save options
+    # Enable asynchronous episode saving (non-blocking save operations)
+    use_async_save: bool = True
+    # Maximum number of episodes that can be queued for async saving
+    async_save_queue_size: int = 50
+    # Timeout in seconds for save operations
+    async_save_timeout_s: int = 300
+    # Maximum retry attempts for failed saves
+    async_save_max_retries: int = 3
+
+    # Cloud offload mode (CLOUD environment variable):
+    #   0 = Local only (encode locally, no upload)
+    #   1 = Cloud raw (skip encoding, upload raw images to cloud)
+    #   2 = Edge (skip encoding, rsync to edge server)
+    #   3 = Cloud encoded (encode locally, upload encoded to cloud)
+    cloud_offload: int = 0
+
     record_cmd = None
 
 
@@ -110,10 +132,34 @@ class Record:
         self.record_cfg = record_cfg
         self.record_cfg.record_cmd = record_cmd
         self.record_cmd = record_cfg.record_cmd
-        
+
         self.last_record_episode_index = 0
         self.record_complete = False
         self.save_data = None
+
+        # Lock to protect buffer swap during save_async (prevents race condition
+        # where recording thread adds frame while buffer is being captured)
+        self._buffer_lock = threading.Lock()
+
+        # Pause flag to stop recording during environment reset
+        self._recording_paused = False
+
+        # Async save support
+        self.use_async_save = getattr(record_cfg, 'use_async_save', True)  # Default to True
+        self.async_saver = None
+
+        # Cloud offload mode: 0=local, 1=cloud raw, 2=edge, 3=cloud encoded
+        self.cloud_offload = getattr(record_cfg, 'cloud_offload', 0)
+        # Skip encoding for modes 1 (cloud raw) and 2 (edge) - they do encoding remotely
+        # Modes 0 (local) and 3 (cloud encoded) do local encoding
+        self.skip_encoding = self.cloud_offload in (1, 2)
+        if self.use_async_save:
+            max_queue_size = getattr(record_cfg, 'async_save_queue_size', 10)
+            self.async_saver = AsyncEpisodeSaver(max_queue_size=max_queue_size)
+
+        action_features = hw_to_dataset_features(robot.action_features, "action", self.robot.use_videos)
+        obs_features = hw_to_dataset_features(robot.observation_features, "observation", self.robot.use_videos)
+        dataset_features = {**action_features, **obs_features}
 
         if self.record_cfg.resume:
             self.dataset = DoRobotDataset(
@@ -138,6 +184,7 @@ class Record:
                 record_cfg.fps,
                 root=record_cfg.root,
                 robot=robot,
+                features=dataset_features,
                 use_videos=record_cfg.video,
                 use_audios=len(robot.microphones) > 0,
                 image_writer_processes=record_cfg.num_image_writer_processes,
@@ -147,20 +194,78 @@ class Record:
         self.thread = threading.Thread(target=self.process, daemon=True)
         self.running = True
 
+    def _create_new_episode_buffer(self) -> dict:
+        """
+        Create a new episode buffer with a pre-allocated episode index.
+
+        When using async save, the episode index is allocated from the
+        AsyncEpisodeSaver's counter to ensure correct sequencing even when
+        multiple episodes are being saved in parallel.
+        """
+        if self.use_async_save and self.async_saver:
+            # Pre-allocate index from async saver
+            episode_index = self.async_saver.allocate_next_index()
+            logging.info(f"[Record] Pre-allocated episode index {episode_index}")
+            return self.dataset.create_episode_buffer(episode_index=episode_index)
+        else:
+            # Use default behavior (based on meta.total_episodes)
+            return self.dataset.create_episode_buffer()
+
     def start(self):
+        # Start async saver BEFORE recording thread to ensure proper buffer setup
+        if self.use_async_save and self.async_saver:
+            initial_ep_idx = self.dataset.meta.total_episodes
+            self.async_saver.start(initial_episode_index=initial_ep_idx)
+            logging.info(f"[Record] Async saver started (initial_ep_idx={initial_ep_idx})")
+
+            # Create initial episode buffer with pre-allocated index
+            # This MUST happen before the recording thread starts to avoid race conditions
+            self.dataset.episode_buffer = self._create_new_episode_buffer()
+
+        # Now start the recording thread
         self.thread.start()
         self.running = True
 
+    def pause(self):
+        """Pause recording - stop adding frames during environment reset."""
+        self._recording_paused = True
+        logging.info("[Record] Recording paused for environment reset")
+
+    def resume(self, clear_buffer: bool = True):
+        """
+        Resume recording after environment reset.
+
+        Args:
+            clear_buffer: If True, clear any frames that may have been recorded
+                         during the pause (shouldn't happen, but safety measure).
+        """
+        if clear_buffer:
+            # Create fresh buffer to ensure no stray frames from reset phase
+            with self._buffer_lock:
+                self.dataset.episode_buffer = self._create_new_episode_buffer()
+        self._recording_paused = False
+        logging.info("[Record] Recording resumed")
+
     def process(self):
         while self.running:
+            # Skip recording when paused (during environment reset)
+            if self._recording_paused:
+                time.sleep(0.01)
+                continue
+
             if self.dataset is not None:
                 start_loop_t = time.perf_counter()
 
                 observation = self.daemon.get_observation()
                 action = self.daemon.get_obs_action()
 
-                frame = {**observation, **action, "task": self.record_cfg.single_task}
-                self.dataset.add_frame(frame)
+                if self.dataset is not None:
+                    observation_frame = build_dataset_frame(self.dataset.features, observation, prefix="observation")
+                    action_frame = build_dataset_frame(self.dataset.features, action, prefix="action")
+                    frame = {**observation_frame, **action_frame}
+                    # Use lock to prevent race condition with save_async buffer swap
+                    with self._buffer_lock:
+                        self.dataset.add_frame(frame, self.record_cfg.single_task)
 
                 dt_s = time.perf_counter() - start_loop_t
 
@@ -174,20 +279,81 @@ class Record:
             self.thread.join()
             self.dataset.stop_audio_writer()
 
+        # CRITICAL: Wait for image_writer to finish ALL queued images BEFORE async saves
+        # Without this, async saves will fail because images haven't been written yet
+        if self.dataset.image_writer is not None:
+            logging.info("[Record] Waiting for image_writer to complete all pending images...")
+            self.dataset.image_writer.wait_until_done()
+            logging.info("[Record] Image writer finished")
+
+        # Stop async saver if enabled (wait for pending saves)
+        if self.use_async_save and self.async_saver:
+            status = self.async_saver.get_status()
+            if status["pending_count"] > 0:
+                logging.info(f"[Record] Waiting for {status['pending_count']} pending saves...")
+                self.async_saver.wait_all_complete(timeout=300.0)  # 5 min timeout for saves
+
         # stop_recording(robot, listener, record_cfg.display_cameras)
         # log_say("Stop recording", record_cfg.play_sounds, blocking=True)
 
-    def save(self) -> dict:
-        print("will save_episode")
+    def save_async(self, skip_encoding: bool = False) -> EpisodeMetadata:
+        """
+        Queue episode for asynchronous saving.
+        Returns metadata immediately without blocking.
 
-        episode_index = self.dataset.save_episode()
+        The episode buffer already has a pre-allocated episode_index
+        (assigned when the buffer was created via _create_new_episode_buffer).
+        This ensures images were saved to the correct directory during recording.
+
+        Args:
+            skip_encoding: If True, skip video encoding (cloud offload mode).
+        """
+        import copy
+
+        # CRITICAL: Use lock to atomically capture buffer and swap to new one
+        # This prevents the recording thread from adding frames during the swap
+        with self._buffer_lock:
+            current_ep_idx = self.dataset.episode_buffer.get("episode_index", "?")
+            logging.info(f"[Record] Queueing episode {current_ep_idx} for async save (skip_encoding={skip_encoding})...")
+
+            # Deep copy the buffer INSIDE the lock (before recording thread can add more frames)
+            buffer_copy = copy.deepcopy(self.dataset.episode_buffer)
+
+            # Create new episode buffer INSIDE the lock
+            self.dataset.episode_buffer = self._create_new_episode_buffer()
+
+        # Queue save task with the copied buffer (outside lock to minimize lock hold time)
+        metadata = self.async_saver.queue_save(
+            episode_buffer=buffer_copy,  # Pass the COPY, not the live buffer
+            dataset=self.dataset,
+            record_cfg=self.record_cfg,
+            record_cmd=self.record_cmd,
+            skip_encoding=skip_encoding,
+        )
+
+        # Update local state immediately
+        self.last_record_episode_index = metadata.episode_index
+        self.record_complete = True
+
+        logging.info(f"[Record] Episode {metadata.episode_index} queued (pos={metadata.queue_position})")
+        return metadata
+
+    def save_sync(self, skip_encoding: bool = False) -> dict:
+        """Original synchronous save method.
+
+        Args:
+            skip_encoding: If True, skip video encoding (cloud offload mode).
+        """
+        print(f"will save_episode (skip_encoding={skip_encoding})")
+
+        episode_index = self.dataset.save_episode(skip_encoding=skip_encoding)
 
         print("save_episode succcess, episode_index:", episode_index)
 
         update_dataid_json(self.record_cfg.root, episode_index,  self.record_cmd)
         if episode_index == 0 and self.dataset.meta.total_episodes == 1:
             update_common_record_json(self.record_cfg.root, self.record_cmd)
-        
+
         print("update_dataid_json succcess")
 
         if self.record_cfg.push_to_hub:
@@ -215,6 +381,25 @@ class Record:
         self.last_record_episode_index = episode_index
 
         self.save_data = data
+        return data
+
+    def save(self, skip_encoding: bool | None = None) -> EpisodeMetadata | dict:
+        """
+        Save episode - async by default, fallback to sync if needed.
+
+        Args:
+            skip_encoding: If True, skip video encoding and keep raw PNG images.
+                          If None (default), uses self.skip_encoding setting.
+                          Used for cloud offload mode where encoding is done on server.
+        """
+        # Use skip_encoding setting if not explicitly specified
+        if skip_encoding is None:
+            skip_encoding = self.skip_encoding
+
+        if self.use_async_save:
+            return self.save_async(skip_encoding=skip_encoding)
+        else:
+            return self.save_sync(skip_encoding=skip_encoding)
 
     def discard(self):
         if self.record_complete == True:

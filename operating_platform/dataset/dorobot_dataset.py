@@ -2,16 +2,20 @@ import os
 import contextlib
 import logging
 import shutil
+import threading
 from pathlib import Path
 from typing import Callable
 
 import datasets
 import numpy as np
 import packaging.version
+import pandas as pd
 import PIL.Image
+import pyarrow as pa
+import pyarrow.parquet as pq
 import torch
 import torch.utils
-from datasets import concatenate_datasets, load_dataset
+from datasets import concatenate_datasets, load_dataset, Dataset
 from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.constants import REPOCARD_NAME
 from huggingface_hub.errors import RevisionNotFoundError
@@ -31,8 +35,18 @@ from operating_platform.utils.dataset import (
     DEFAULT_FEATURES,
     DEFAULT_IMAGE_PATH,
     DEFAULT_AUDIO_PATH,
+    DEFAULT_DATA_PATH,
+    DEFAULT_VIDEO_PATH,
+    DEFAULT_EPISODES_PATH,
+    DEFAULT_TASKS_PATH,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_DATA_FILE_SIZE_IN_MB,
+    DEFAULT_VIDEO_FILE_SIZE_IN_MB,
+    EPISODES_DIR,
     INFO_PATH,
-    TASKS_PATH,
+    # Legacy paths for backward compatibility
+    LEGACY_EPISODES_PATH,
+    LEGACY_TASKS_PATH,
     append_jsonlines,
     backward_compatible_episodes_stats,
     check_delta_timestamps,
@@ -40,37 +54,50 @@ from operating_platform.utils.dataset import (
     create_empty_dataset_info,
     create_lerobot_dataset_card,
     embed_images,
+    flatten_dict,
+    unflatten_dict,
     get_delta_indices,
     get_episode_data_index,
-
+    get_file_size_in_mb,
     get_hf_features_from_features,
-
     hf_transform_to_torch,
     is_valid_version,
     load_episodes,
     load_episodes_stats,
+    load_episodes_v30,
     load_info,
+    load_nested_dataset,
     load_stats,
     load_tasks,
+    load_tasks_v30,
+    update_chunk_file_indices,
     validate_episode_buffer,
     validate_frame,
     write_episode,
     write_episode_stats,
+    write_episodes_v30,
     write_info,
     write_json,
+    write_stats,
+    write_tasks_v30,
     delete_episode,
     delete_episode_stats,
+    _validate_feature_names,
 )
 from operating_platform.utils.video import (
     VideoFrame,
+    concatenate_video_files,
     decode_video_frames_torchvision,
     encode_video_frames,
+    get_video_duration_in_s,
     get_video_info,
 )
 from operating_platform.robot.robots.utils import Robot
 
-LEROBOT_DATASET_VERSION = "v2.1"
-DOROBOT_DATASET_VERSION = "v1.0"
+
+# v3.0: Updated version constants
+LEROBOT_DATASET_VERSION = "v3.0"
+DOROBOT_DATASET_VERSION = "v1.1"
 
 
 class DoRobotDatasetMetadata:
@@ -80,10 +107,20 @@ class DoRobotDatasetMetadata:
         root: str | Path | None = None,
         revision: str | None = None,
         force_cache_sync: bool = False,
+        metadata_buffer_size: int = 10,
     ):
         self.repo_id = repo_id
         self.revision = revision if revision else DOROBOT_DATASET_VERSION
         self.root = Path(root) if root is not None else DOROBOT_DATASET / repo_id
+
+        # Thread safety: lock for metadata updates (async save compatibility)
+        self._meta_lock = threading.Lock()
+
+        # v3.0: Metadata buffering for efficient writes
+        self.writer = None
+        self.latest_episode = None
+        self.metadata_buffer: list[dict] = []
+        self.metadata_buffer_size = metadata_buffer_size
 
         try:
             if force_cache_sync:
@@ -100,14 +137,28 @@ class DoRobotDatasetMetadata:
     def load_metadata(self):
         self.info = load_info(self.root)
         check_version_compatibility(self.repo_id, self._version, DOROBOT_DATASET_VERSION)
-        self.tasks, self.task_to_task_index = load_tasks(self.root)
-        self.episodes = load_episodes(self.root)
-        if self._version < packaging.version.parse("v2.1"):
+
+        # v3.0: Load from parquet format
+        if self._version >= packaging.version.parse("v3.0"):
+            self.tasks = load_tasks_v30(self.root)
+            self.task_to_task_index = {
+                task: int(self.tasks.loc[task, "task_index"])
+                for task in self.tasks.index
+            }
+            self.episodes = load_episodes_v30(self.root)
             self.stats = load_stats(self.root)
-            self.episodes_stats = backward_compatible_episodes_stats(self.stats, self.episodes)
+            # Episodes stats are embedded in episodes parquet in v3.0
+            self.episodes_stats = None
+        # v2.x: Load from JSONL format (legacy)
         else:
-            self.episodes_stats = load_episodes_stats(self.root)
-            self.stats = aggregate_stats(list(self.episodes_stats.values()))
+            self.tasks, self.task_to_task_index = load_tasks(self.root)
+            self.episodes = load_episodes(self.root)
+            if self._version < packaging.version.parse("v2.1"):
+                self.stats = load_stats(self.root)
+                self.episodes_stats = backward_compatible_episodes_stats(self.stats, self.episodes)
+            else:
+                self.episodes_stats = load_episodes_stats(self.root)
+                self.stats = aggregate_stats(list(self.episodes_stats.values()))
 
     def pull_from_repo(
         self,
@@ -126,29 +177,125 @@ class DoRobotDatasetMetadata:
     @property
     def _version(self) -> packaging.version.Version:
         """Codebase version used to create this dataset."""
-        return packaging.version.parse(self.info["dorobot_dataset_version"])
+        return packaging.version.parse(self.info["codebase_version"])
 
-    def get_data_file_path(self, ep_index: int) -> Path:
-        ep_chunk = self.get_episode_chunk(ep_index)
-        fpath = self.data_path.format(episode_chunk=ep_chunk, episode_index=ep_index)
+    def get_data_file_path(self, ep_index: int, chunk_index: int = None, file_index: int = None) -> Path:
+        """Get data file path for an episode.
+
+        v3.0: Uses chunk_index/file_index from episode metadata or provided values.
+        v2.x: Uses episode-based chunking.
+
+        Args:
+            ep_index: Episode index
+            chunk_index: Override chunk index (for new episodes not yet in metadata)
+            file_index: Override file index (for new episodes not yet in metadata)
+        """
+        if self._version >= packaging.version.parse("v3.0"):
+            # v3.0: Use provided indices or look up from episode metadata
+            if chunk_index is not None and file_index is not None:
+                # Use provided indices (for new episodes)
+                chunk_idx, file_idx = chunk_index, file_index
+            elif self.episodes is not None and ep_index < len(self.episodes):
+                # Look up from existing episode metadata
+                if isinstance(self.episodes, Dataset):
+                    ep = self.episodes[ep_index]
+                    chunk_idx = ep["data/chunk_index"]
+                    file_idx = ep["data/file_index"]
+                else:
+                    ep = self.episodes[ep_index]
+                    chunk_idx = ep.get("data/chunk_index", 0)
+                    file_idx = ep.get("data/file_index", 0)
+            else:
+                # New episode: use sequential file index, all in chunk 0 for now
+                # Size-based chunking is handled during consolidation
+                chunk_idx = 0
+                file_idx = ep_index
+            fpath = self.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
+        else:
+            # v2.x: Episode-based chunking
+            ep_chunk = self.get_episode_chunk(ep_index)
+            fpath = self.data_path.format(episode_chunk=ep_chunk, episode_index=ep_index)
         return Path(fpath)
-    
-    def get_image_file_path(self, ep_index: int, img_key: str, frame_index) -> Path:
-        # ep_chunk = self.get_episode_chunk(ep_index)
+
+    def get_image_file_path(self, ep_index: int, img_key: str, frame_index: int) -> Path:
+        """Get image file path for a frame."""
         fpath = self.image_path.format(image_key=img_key, episode_index=ep_index, frame_index=frame_index)
         return Path(fpath)
 
-    def get_video_file_path(self, ep_index: int, vid_key: str) -> Path:
-        ep_chunk = self.get_episode_chunk(ep_index)
-        fpath = self.video_path.format(episode_chunk=ep_chunk, video_key=vid_key, episode_index=ep_index)
+    def get_video_file_path(self, ep_index: int, vid_key: str, chunk_index: int = None, file_index: int = None) -> Path:
+        """Get video file path for an episode.
+
+        v3.0: Uses chunk_index/file_index from episode metadata or provided values.
+        v2.x: Uses episode-based chunking.
+
+        Args:
+            ep_index: Episode index
+            vid_key: Video key (e.g., "image_top")
+            chunk_index: Override chunk index (for new episodes)
+            file_index: Override file index (for new episodes)
+        """
+        if self._version >= packaging.version.parse("v3.0"):
+            # v3.0: Use provided indices or look up from episode metadata
+            if chunk_index is not None and file_index is not None:
+                chunk_idx, file_idx = chunk_index, file_index
+            elif self.episodes is not None and ep_index < len(self.episodes):
+                if isinstance(self.episodes, Dataset):
+                    ep = self.episodes[ep_index]
+                    chunk_idx = ep.get(f"videos/{vid_key}/chunk_index", 0)
+                    file_idx = ep.get(f"videos/{vid_key}/file_index", ep_index)
+                else:
+                    ep = self.episodes[ep_index]
+                    chunk_idx = ep.get(f"videos/{vid_key}/chunk_index", 0)
+                    file_idx = ep.get(f"videos/{vid_key}/file_index", ep_index)
+            else:
+                # New episode: use sequential file index
+                chunk_idx = 0
+                file_idx = ep_index
+            fpath = self.video_path.format(video_key=vid_key, chunk_index=chunk_idx, file_index=file_idx)
+        else:
+            # v2.x: Episode-based chunking
+            ep_chunk = self.get_episode_chunk(ep_index)
+            fpath = self.video_path.format(episode_chunk=ep_chunk, video_key=vid_key, episode_index=ep_index)
         return Path(fpath)
-    
-    def get_audio_file_path(self, ep_index: int, aud_key: str) -> Path:
-        ep_chunk = self.get_episode_chunk(ep_index)
-        fpath = self.audio_path.format(episode_chunk=ep_chunk, audio_key=aud_key, episode_index=ep_index)
+
+    def get_audio_file_path(self, ep_index: int, aud_key: str, chunk_index: int = None, file_index: int = None) -> Path:
+        """Get audio file path for an episode.
+
+        v3.0: Uses chunk_index/file_index from episode metadata (DoRobot custom).
+        v2.x: Uses episode-based chunking.
+
+        Args:
+            ep_index: Episode index
+            aud_key: Audio key (e.g., "mic0")
+            chunk_index: Override chunk index (for new episodes)
+            file_index: Override file index (for new episodes)
+        """
+        if self._version >= packaging.version.parse("v3.0"):
+            # v3.0: Use provided indices or look up from episode metadata
+            if chunk_index is not None and file_index is not None:
+                chunk_idx, file_idx = chunk_index, file_index
+            elif self.episodes is not None and ep_index < len(self.episodes):
+                if isinstance(self.episodes, Dataset):
+                    ep = self.episodes[ep_index]
+                    chunk_idx = ep.get(f"audio/{aud_key}/chunk_index", 0)
+                    file_idx = ep.get(f"audio/{aud_key}/file_index", ep_index)
+                else:
+                    ep = self.episodes[ep_index]
+                    chunk_idx = ep.get(f"audio/{aud_key}/chunk_index", 0)
+                    file_idx = ep.get(f"audio/{aud_key}/file_index", ep_index)
+            else:
+                # New episode: use sequential file index
+                chunk_idx = 0
+                file_idx = ep_index
+            fpath = self.audio_path.format(audio_key=aud_key, chunk_index=chunk_idx, file_index=file_idx)
+        else:
+            # v2.x: Episode-based chunking
+            ep_chunk = self.get_episode_chunk(ep_index)
+            fpath = self.audio_path.format(episode_chunk=ep_chunk, audio_key=aud_key, episode_index=ep_index)
         return Path(fpath)
 
     def get_episode_chunk(self, ep_index: int) -> int:
+        """Get chunk index for legacy v2.x format."""
         return ep_index // self.chunks_size
 
     @property
@@ -233,13 +380,26 @@ class DoRobotDatasetMetadata:
 
     @property
     def total_chunks(self) -> int:
-        """Total number of chunks (groups of episodes)."""
-        return self.info["total_chunks"]
+        """Total number of chunks (groups of episodes).
+
+        Note: In v3.0, this is computed dynamically from episodes.
+        """
+        return self.info.get("total_chunks", 0)
 
     @property
     def chunks_size(self) -> int:
-        """Max number of episodes per chunk."""
-        return self.info["chunks_size"]
+        """Max number of files per chunk directory (v3.0) or episodes per chunk (v2.x)."""
+        return self.info.get("chunks_size", DEFAULT_CHUNK_SIZE)
+
+    @property
+    def data_files_size_in_mb(self) -> int:
+        """Max size per data file in MB (v3.0 only)."""
+        return self.info.get("data_files_size_in_mb", DEFAULT_DATA_FILE_SIZE_IN_MB)
+
+    @property
+    def video_files_size_in_mb(self) -> int:
+        """Max size per video file in MB (v3.0 only)."""
+        return self.info.get("video_files_size_in_mb", DEFAULT_VIDEO_FILE_SIZE_IN_MB)
 
     def get_task_index(self, task: str) -> int | None:
         """
@@ -251,20 +411,32 @@ class DoRobotDatasetMetadata:
     def add_task(self, task: str):
         """
         Given a task in natural language, add it to the dictionary of tasks.
+        Thread-safe via _meta_lock.
         """
-        if task in self.task_to_task_index:
-            raise ValueError(f"The task '{task}' already exists and can't be added twice.")
+        with self._meta_lock:
+            if task in self.task_to_task_index:
+                raise ValueError(f"The task '{task}' already exists and can't be added twice.")
 
-        task_index = self.info["total_tasks"]
-        self.task_to_task_index[task] = task_index
-        self.tasks[task_index] = task
-        self.info["total_tasks"] += 1
+            task_index = self.info["total_tasks"]
+            self.task_to_task_index[task] = task_index
 
-        task_dict = {
-            "task_index": task_index,
-            "task": task,
-        }
-        append_jsonlines(task_dict, self.root / TASKS_PATH)
+            # v3.0: Store tasks in DataFrame and write to parquet
+            if self._version >= packaging.version.parse("v3.0"):
+                if self.tasks is None or len(self.tasks) == 0:
+                    self.tasks = pd.DataFrame({"task_index": [task_index]}, index=[task])
+                else:
+                    self.tasks.loc[task] = task_index
+                write_tasks_v30(self.tasks, self.root)
+            # v2.x: Store tasks in dict and write to JSONL
+            else:
+                self.tasks[task_index] = task
+                task_dict = {
+                    "task_index": task_index,
+                    "task": task,
+                }
+                append_jsonlines(task_dict, self.root / LEGACY_TASKS_PATH)
+
+            self.info["total_tasks"] += 1
 
     def save_episode(
         self,
@@ -272,32 +444,143 @@ class DoRobotDatasetMetadata:
         episode_length: int,
         episode_tasks: list[str],
         episode_stats: dict[str, dict],
+        episode_metadata: dict | None = None,
+        skip_encoding: bool = False,
     ) -> None:
-        self.info["total_episodes"] += 1
-        self.info["total_frames"] += episode_length
+        """
+        Save episode metadata to disk.
+        Thread-safe via _meta_lock for async save compatibility.
 
-        chunk = self.get_episode_chunk(episode_index)
-        if chunk >= self.total_chunks:
-            self.info["total_chunks"] += 1
+        Args:
+            episode_index: The episode index
+            episode_length: Number of frames in this episode
+            episode_tasks: List of task descriptions for this episode
+            episode_stats: Statistics for this episode
+            episode_metadata: v3.0 chunk/file indices and timestamps (optional)
+            skip_encoding: If True, skip video info update (cloud offload mode)
+        """
+        with self._meta_lock:
+            self.info["total_episodes"] += 1
+            self.info["total_frames"] += episode_length
+            self.info["splits"] = {"train": f"0:{self.info['total_episodes']}"}
 
-        self.info["splits"] = {"train": f"0:{self.info['total_episodes']}"}
-        self.info["total_videos"] += len(self.video_keys)
-        if len(self.video_keys) > 0:
-            self.update_video_info()
+            # v3.0: Use metadata buffering with parquet format
+            if self._version >= packaging.version.parse("v3.0"):
+                # Build episode dict with v3.0 structure
+                episode_dict = {
+                    "episode_index": episode_index,
+                    "tasks": episode_tasks,
+                    "length": episode_length,
+                }
+                # Add chunk/file indices if provided
+                if episode_metadata:
+                    episode_dict.update(episode_metadata)
+                # Flatten and add stats
+                episode_dict.update(flatten_dict({"stats": episode_stats}))
 
-        write_info(self.info, self.root)
+                # Add to metadata buffer
+                self._save_episode_metadata(episode_dict)
 
-        episode_dict = {
-            "episode_index": episode_index,
-            "tasks": episode_tasks,
-            "length": episode_length,
-        }
-        self.episodes[episode_index] = episode_dict
-        write_episode(episode_dict, self.root)
+                # Update in-memory episodes dict for immediate access
+                self.episodes[episode_index] = episode_dict
 
-        self.episodes_stats[episode_index] = episode_stats
-        self.stats = aggregate_stats([self.stats, episode_stats]) if self.stats else episode_stats
-        write_episode_stats(episode_index, episode_stats, self.root)
+                # Update global stats
+                self.stats = aggregate_stats([self.stats, episode_stats]) if self.stats else episode_stats
+                write_stats(self.stats, self.root)
+
+            # v2.x: Legacy JSONL format
+            else:
+                chunk = self.get_episode_chunk(episode_index)
+                if chunk >= self.total_chunks:
+                    self.info["total_chunks"] += 1
+
+                if not skip_encoding:
+                    self.info["total_videos"] += len(self.video_keys)
+
+                episode_dict = {
+                    "episode_index": episode_index,
+                    "tasks": episode_tasks,
+                    "length": episode_length,
+                }
+                self.episodes[episode_index] = episode_dict
+                write_episode(episode_dict, self.root)
+
+                self.episodes_stats[episode_index] = episode_stats
+                self.stats = aggregate_stats([self.stats, episode_stats]) if self.stats else episode_stats
+                write_episode_stats(episode_index, episode_stats, self.root)
+
+            # Update video info if encoding was done
+            if not skip_encoding and len(self.video_keys) > 0:
+                self.update_video_info()
+
+            write_info(self.info, self.root)
+
+    def _save_episode_metadata(self, episode_dict: dict) -> None:
+        """Save episode metadata using v3.0 buffering system.
+
+        Adds episode to buffer and flushes when buffer is full.
+        """
+        # Wrap values in lists for DataFrame/parquet compatibility
+        wrapped_dict = {}
+        for key, value in episode_dict.items():
+            if isinstance(value, (list, np.ndarray)):
+                wrapped_dict[key] = [value]
+            else:
+                wrapped_dict[key] = [value]
+
+        self.metadata_buffer.append(wrapped_dict)
+        self.latest_episode = wrapped_dict
+
+        if len(self.metadata_buffer) >= self.metadata_buffer_size:
+            self._flush_metadata_buffer()
+
+    def _flush_metadata_buffer(self) -> None:
+        """Write buffered episode metadata to parquet."""
+        if len(self.metadata_buffer) == 0:
+            return
+
+        # Combine all buffered episodes
+        combined_dict = {}
+        for episode_dict in self.metadata_buffer:
+            for key, value in episode_dict.items():
+                if key not in combined_dict:
+                    combined_dict[key] = []
+                # Unwrap single-element lists
+                val = value[0] if isinstance(value, list) and len(value) == 1 else value
+                if isinstance(val, np.ndarray):
+                    combined_dict[key].append(val.tolist())
+                else:
+                    combined_dict[key].append(val)
+
+        # Determine chunk/file indices for metadata file
+        first_ep = self.metadata_buffer[0]
+        chunk_idx = first_ep.get("meta/episodes/chunk_index", [0])[0] if "meta/episodes/chunk_index" in first_ep else 0
+        file_idx = first_ep.get("meta/episodes/file_index", [0])[0] if "meta/episodes/file_index" in first_ep else 0
+
+        # Write to parquet
+        fpath = self.root / DEFAULT_EPISODES_PATH.format(chunk_index=chunk_idx, file_index=file_idx)
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+
+        table = pa.Table.from_pydict(combined_dict)
+        if not self.writer:
+            self.writer = pq.ParquetWriter(fpath, schema=table.schema, compression="snappy")
+
+        self.writer.write_table(table)
+        self.metadata_buffer.clear()
+
+    def _close_writer(self) -> None:
+        """Close parquet writer and flush remaining buffer."""
+        self._flush_metadata_buffer()
+        if self.writer:
+            self.writer.close()
+            self.writer = None
+
+    def __del__(self):
+        """Cleanup on destruction."""
+        try:
+            self._close_writer()
+        except Exception:
+            pass  # Ignore errors during cleanup
 
     def remove_episode(self, ep_index: int) -> None:
     #     episode_tasks: list[str],
@@ -367,31 +650,43 @@ class DoRobotDatasetMetadata:
         obj.repo_id = repo_id
         obj.root = Path(root) if root is not None else DOROBOT_DATASET / repo_id
 
+        # Thread safety: lock for metadata updates (async save compatibility)
+        obj._meta_lock = threading.Lock()
+
+        # v3.0: Metadata buffering for efficient writes
+        obj.writer = None
+        obj.latest_episode = None
+        obj.metadata_buffer = []
+        obj.metadata_buffer_size = 10
+
         obj.root.mkdir(parents=True, exist_ok=True)
 
         if robot is not None:
-            features = get_features_from_robot(robot, use_videos)
+            # features = get_features_from_robot(robot, use_videos)
             robot_type = robot.robot_type
             if not all(cam.fps == fps for cam in robot.cameras.values()):
                 logging.warning(
                     f"Some cameras in your {robot.robot_type} robot don't have an fps matching the fps of your dataset."
                     "In this case, frames from lower fps cameras will be repeated to fill in the blanks."
                 )
-        elif features is None:
-            raise ValueError(
-                "Dataset features must either come from a Robot or explicitly passed upon creation."
-            )
-        else:
-            # TODO(aliberts, rcadene): implement sanity check for features
-            features = {**features, **DEFAULT_FEATURES}
+        # elif features is None:
+        #     raise ValueError(
+        #         "Dataset features must either come from a Robot or explicitly passed upon creation."
+        #     )
+        # else:
+        #     # TODO(aliberts, rcadene): implement sanity check for features
+        #     features = {**features, **DEFAULT_FEATURES}
 
-            # check if none of the features contains a "/" in their names,
-            # as this would break the dict flattening in the stats computation, which uses '/' as separator
-            for key in features:
-                if "/" in key:
-                    raise ValueError(f"Feature names should not contain '/'. Found '/' in feature '{key}'.")
+        #     # check if none of the features contains a "/" in their names,
+        #     # as this would break the dict flattening in the stats computation, which uses '/' as separator
+        #     for key in features:
+        #         if "/" in key:
+        #             raise ValueError(f"Feature names should not contain '/'. Found '/' in feature '{key}'.")
 
-            features = {**features, **DEFAULT_FEATURES}
+        #     features = {**features, **DEFAULT_FEATURES}
+
+        features = {**features, **DEFAULT_FEATURES}
+        _validate_feature_names(features)
 
         obj.tasks, obj.task_to_task_index = {}, {}
         obj.episodes_stats, obj.stats, obj.episodes = {}, {}, {}
@@ -547,12 +842,23 @@ class DoRobotDataset(torch.utils.data.Dataset):
         try:
             if force_cache_sync:
                 raise FileNotFoundError
-            assert all((self.root / fpath).is_file() for fpath in self.get_episodes_file_paths())
+            # Only check parquet files exist (not videos) for local resume
+            # Videos may not exist in cloud offload mode
+            parquet_files = self.get_parquet_file_paths()
+            assert all((self.root / fpath).is_file() for fpath in parquet_files)
             self.hf_dataset = self.load_hf_dataset()
         except (AssertionError, FileNotFoundError, NotADirectoryError):
-            self.revision = get_safe_version(self.repo_id, self.revision)
-            self.download_episodes(download_videos)
-            self.hf_dataset = self.load_hf_dataset()
+            # Only try to download from Hub if parquet files don't exist locally
+            # This prevents hanging when resuming cloud offload datasets (no Hub repo)
+            parquet_files = self.get_parquet_file_paths()
+            if parquet_files and all((self.root / fpath).is_file() for fpath in parquet_files):
+                # Parquet files exist locally, just load them (skip video check)
+                self.hf_dataset = self.load_hf_dataset()
+            else:
+                # Try to download from Hub
+                self.revision = get_safe_version(self.repo_id, self.revision)
+                self.download_episodes(download_videos)
+                self.hf_dataset = self.load_hf_dataset()
 
         self.episode_data_index = get_episode_data_index(self.meta.episodes, self.episodes)
 
@@ -664,6 +970,14 @@ class DoRobotDataset(torch.utils.data.Dataset):
             fpaths += video_files
 
         return fpaths
+
+    def get_parquet_file_paths(self) -> list[str]:
+        """Get only parquet file paths (not videos).
+
+        Used for local resume check - videos may not exist in cloud offload mode.
+        """
+        episodes = self.episodes if self.episodes is not None else list(range(self.meta.total_episodes))
+        return [str(self.meta.get_data_file_path(ep_idx)) for ep_idx in episodes]
 
     def load_hf_dataset(self) -> datasets.Dataset:
         """hf_dataset contains all the observations, states, actions, rewards, etc."""
@@ -845,7 +1159,7 @@ class DoRobotDataset(torch.utils.data.Dataset):
         else:
             self.image_writer.save_image(image=image, fpath=fpath)
 
-    def add_frame(self, frame: dict) -> None:
+    def add_frame(self, frame: dict, task: str) -> None:
         """
         This function only adds the frame to the episode_buffer. Apart from images — which are written in a
         temporary directory — nothing is written to disk. To save those frames, the 'save_episode()' method
@@ -863,17 +1177,29 @@ class DoRobotDataset(torch.utils.data.Dataset):
 
         # Automatically add frame_index and timestamp to episode buffer
         frame_index = self.episode_buffer["size"]
-        timestamp = frame.pop("timestamp") if "timestamp" in frame else frame_index / self.fps
+
+        # IMPORTANT: Always calculate timestamp from frame_index to ensure consistency.
+        # Do NOT use timestamp from frame dict as it could be stale or from wrong episode.
+        # This prevents timestamp sync errors during training.
+        timestamp = frame_index / self.fps
+
+        # Validation: Ensure timestamps are monotonically increasing within episode
+        if len(self.episode_buffer["timestamp"]) > 0:
+            last_timestamp = self.episode_buffer["timestamp"][-1]
+            if timestamp <= last_timestamp:
+                logging.warning(
+                    f"[Dataset] Timestamp anomaly detected! frame_index={frame_index}, "
+                    f"calculated_ts={timestamp:.4f}, last_ts={last_timestamp:.4f}, "
+                    f"episode_idx={self.episode_buffer.get('episode_index', '?')}, "
+                    f"buffer_size={self.episode_buffer['size']}"
+                )
+
         self.episode_buffer["frame_index"].append(frame_index)
         self.episode_buffer["timestamp"].append(timestamp)
+        self.episode_buffer["task"].append(task)
 
         # Add frame features to episode_buffer
         for key in frame:
-            if key == "task":
-                # Note: we associate the task in natural language to its task index during `save_episode`
-                self.episode_buffer["task"].append(frame["task"])
-                continue
-
             if key not in self.features:
                 raise ValueError(
                     f"An element of the frame is not in the features. '{key}' not in '{self.features.keys()}'."
@@ -892,7 +1218,7 @@ class DoRobotDataset(torch.utils.data.Dataset):
 
         self.episode_buffer["size"] += 1
 
-    def save_episode(self, episode_data: dict | None = None) -> int:
+    def save_episode(self, episode_data: dict | None = None, skip_encoding: bool = False) -> int:
         """
         This will save to disk the current episode in self.episode_buffer.
 
@@ -900,29 +1226,71 @@ class DoRobotDataset(torch.utils.data.Dataset):
             episode_data (dict | None, optional): Dict containing the episode data to save. If None, this will
                 save the current episode in self.episode_buffer, which is filled with 'add_frame'. Defaults to
                 None.
+            skip_encoding (bool, optional): If True, skip video encoding and keep raw PNG images.
+                This is used for cloud offload mode where encoding is done on the cloud server.
+                Defaults to False.
         """
-        if not episode_data:
+        import copy
+
+        if episode_data:
+            # The async saver already deep copies the buffer before queuing.
+            # We don't need another copy here, just use the passed data.
+            episode_buffer = episode_data
+        else:
             episode_buffer = self.episode_buffer
+
+        # size and task are special cases that won't be added to hf_dataset
+        # Check if they exist (may have been removed by a previous failed attempt)
+        episode_length = episode_buffer.get("size")
+        tasks = episode_buffer.get("task")
+
+        # If size/task are missing, this is a retry - try to recover from data
+        if episode_length is None:
+            # Try to infer size from observation.state or action length
+            for key in self.features:
+                if key in episode_buffer and isinstance(episode_buffer[key], (list, np.ndarray)):
+                    episode_length = len(episode_buffer[key])
+                    break
+            if episode_length is None:
+                raise ValueError("Cannot determine episode length - size key missing and no data arrays found")
+
+        # Check if this is a retry (task_index already exists as array)
+        is_retry = "task_index" in episode_buffer and isinstance(episode_buffer.get("task_index"), np.ndarray)
+
+        if tasks is None:
+            tasks = []  # Default to empty task list for retry
 
         validate_episode_buffer(episode_buffer, self.meta.total_episodes, self.features)
 
-        # size and task are special cases that won't be added to hf_dataset
-        episode_length = episode_buffer.pop("size")
-        tasks = episode_buffer.pop("task")
-        episode_tasks = list(set(tasks))
-        episode_index = episode_buffer["episode_index"]
+        # Remove size/task from buffer to avoid including in dataset
+        episode_buffer.pop("size", None)
+        episode_buffer.pop("task", None)
+        episode_tasks = list(set(tasks)) if tasks else []
 
-        episode_buffer["index"] = np.arange(self.meta.total_frames, self.meta.total_frames + episode_length)
-        episode_buffer["episode_index"] = np.full((episode_length,), episode_index)
+        # Get scalar episode_index (may already be an array from a failed retry)
+        ep_idx_raw = episode_buffer["episode_index"]
+        if isinstance(ep_idx_raw, np.ndarray):
+            episode_index = int(ep_idx_raw[0]) if len(ep_idx_raw) > 0 else 0
+        else:
+            episode_index = int(ep_idx_raw)
 
-        # Add new tasks to the tasks dictionary
-        for task in episode_tasks:
-            task_index = self.meta.get_task_index(task)
-            if task_index is None:
-                self.meta.add_task(task)
+        # Only update index/episode_index/task_index if not already set (first attempt)
+        if not is_retry or not isinstance(episode_buffer.get("index"), np.ndarray):
+            episode_buffer["index"] = np.arange(self.meta.total_frames, self.meta.total_frames + episode_length)
+            episode_buffer["episode_index"] = np.full((episode_length,), episode_index)
 
-        # Given tasks in natural language, find their corresponding task indices
-        episode_buffer["task_index"] = np.array([self.meta.get_task_index(task) for task in tasks])
+            # Add new tasks to the tasks dictionary
+            for task in episode_tasks:
+                task_index = self.meta.get_task_index(task)
+                if task_index is None:
+                    self.meta.add_task(task)
+
+            # Given tasks in natural language, find their corresponding task indices
+            if tasks:
+                episode_buffer["task_index"] = np.array([self.meta.get_task_index(task) for task in tasks])
+            else:
+                # For retry with empty tasks, use default task index 0
+                episode_buffer["task_index"] = np.zeros(episode_length, dtype=np.int64)
 
         for key, ft in self.features.items():
             # index, episode_index, task_index are already processed above, and image and video
@@ -931,20 +1299,30 @@ class DoRobotDataset(torch.utils.data.Dataset):
                 continue
             episode_buffer[key] = np.stack(episode_buffer[key])
 
-        self.stop_audio_writer()
-        self.wait_audio_writer()
+        # IMPORTANT: Only stop audio writer in synchronous mode (episode_data is None)
+        # When called from async worker (episode_data provided), the recording thread
+        # is still recording and using the shared audio_writer. Stopping it here would
+        # break audio recording for subsequent episodes.
+        if not episode_data:
+            self.stop_audio_writer()
+            self.wait_audio_writer()
 
-        self._wait_image_writer()
+        # Wait for THIS episode's images only (not all images in the queue)
+        # This is critical for async save to work in parallel during recording
+        self._wait_episode_images(episode_index, episode_length)
         self._save_episode_table(episode_buffer, episode_index)
         ep_stats = compute_episode_stats(episode_buffer, self.features)
 
-        if len(self.meta.video_keys) > 0:
+        if len(self.meta.video_keys) > 0 and not skip_encoding:
             video_paths = self.encode_episode_videos(episode_index)
             for key in self.meta.video_keys:
                 episode_buffer[key] = video_paths[key]
+        elif skip_encoding and len(self.meta.video_keys) > 0:
+            logging.info(f"[Dataset] Skipping video encoding for episode {episode_index} (cloud offload mode)")
 
         # `meta.save_episode` be executed after encoding the videos
-        self.meta.save_episode(episode_index, episode_length, episode_tasks, ep_stats)
+        # Pass skip_encoding to avoid calling update_video_info() when videos weren't created
+        self.meta.save_episode(episode_index, episode_length, episode_tasks, ep_stats, skip_encoding=skip_encoding)
 
         ep_data_index = get_episode_data_index(self.meta.episodes, [episode_index])
         ep_data_index_np = {k: t.numpy() for k, t in ep_data_index.items()}
@@ -956,21 +1334,33 @@ class DoRobotDataset(torch.utils.data.Dataset):
             self.tolerance_s,
         )
 
-        if len(self.meta.video_keys) > 0:
-            video_files = list(self.root.rglob("*.mp4"))
-            assert len(video_files) == self.num_episodes * len(self.meta.video_keys)
+        # NOTE: Removed file count assertions for async save compatibility.
+        # With async save, episodes may be saved out of order or have failed saves,
+        # so total file counts may not match num_episodes. Instead, we just verify
+        # that THIS episode's files were created successfully.
+        episode_parquet = self.root / self.meta.get_data_file_path(ep_index=episode_index)
+        if not episode_parquet.exists():
+            raise RuntimeError(f"Failed to create parquet file for episode {episode_index}: {episode_parquet}")
 
-        parquet_files = list(self.root.rglob("*.parquet"))
-        assert len(parquet_files) == self.num_episodes
+        # Only check for video files if we did the encoding
+        if len(self.meta.video_keys) > 0 and not skip_encoding:
+            for key in self.meta.video_keys:
+                episode_video = self.root / self.meta.get_video_file_path(episode_index, key)
+                if not episode_video.exists():
+                    raise RuntimeError(f"Failed to create video file for episode {episode_index}: {episode_video}")
 
-        # delete images
-        if len(self.meta.video_keys) > 0:
+        # delete images for THIS episode only (not the entire images/ folder!)
+        # Image path format: images/{image_key}/episode-{episode_index:06d}/frame-{frame_index:06d}.png
+        # We want to delete episode-XXXXXX/ directory, which is .parent of the frame file
+        # NOTE: In cloud offload mode (skip_encoding=True), we keep the images for cloud-side encoding
+        if len(self.meta.video_keys) > 0 and not skip_encoding:
             for key in self.meta.video_keys:
                 img_dir = self._get_image_file_path(
                     episode_index=episode_index, image_key=key, frame_index=0
-                ).parent
+                ).parent  # This is episode_XXXXXX/ folder, NOT images/ folder
                 if img_dir.is_dir():
                     shutil.rmtree(img_dir)
+                    logging.debug(f"Deleted images for episode {episode_index}: {img_dir}")
 
 
         if not episode_data:  # Reset the buffer
@@ -979,88 +1369,80 @@ class DoRobotDataset(torch.utils.data.Dataset):
         return episode_index
 
     def remove_episode(self, ep_idx: int):
-        print(f"[DEBUG] 开始删除剧集: ep_idx={ep_idx}")
-        
+        """Remove an episode and all its associated files."""
+        logging.info(f"[Dataset] Removing episode {ep_idx}")
+
         if ep_idx == 0 and self.meta.total_episodes == 1:
-            print(f"[WARNING] dorobot_dataset.py remove_episode(): 检测到 ep_idx=0，即将删除整个目录树: {self.root}")
+            logging.warning(f"[Dataset] Removing entire dataset directory: {self.root}")
             shutil.rmtree(self.root)
-            print(f"[INFO] 目录树 {self.root} 已删除")
             return
 
-        # 处理视频文件
-        if len(self.meta.video_keys) > 0:
-            print(f"[INFO] 正在处理视频文件 (keys: {self.meta.video_keys})")
-            for key in self.meta.video_keys:
-                video_path = self.root / self.meta.get_video_file_path(ep_idx, key)
-                if os.path.isfile(video_path):
-                    print(f"[DEBUG] 删除视频文件: {video_path}")
-                    os.remove(video_path)
-                    # 验证删除结果
-                    if not os.path.exists(video_path):
-                        print(f"[SUCCESS] 成功删除视频文件: {video_path}")
-                    else:
-                        print(f"[ERROR] 删除失败！文件仍存在: {video_path}")
-                else:
-                    print(f"[SKIP] 视频文件不存在，跳过删除: {video_path}")
+        # Remove video files
+        for key in self.meta.video_keys:
+            video_path = self.root / self.meta.get_video_file_path(ep_idx, key)
+            if os.path.isfile(video_path):
+                os.remove(video_path)
 
-        # 处理图片文件
-        if len(self.meta.image_keys) > 0:
-            print(f"[INFO] 正在处理图片文件 (keys: {self.meta.image_keys})")
-            for key in self.meta.image_keys:
-                image_dir = self.root / self._get_image_file_path(ep_idx, key, frame_index=0).parent
-                if os.path.isdir(image_dir):
-                    print(f"[DEBUG] 删除图片文件夹: {image_dir}")
-                    shutil.rmtree(image_dir)
-                    # 验证删除结果
-                    if not os.path.exists(image_dir):
-                        print(f"[SUCCESS] 成功删除图片文件夹: {image_dir}")
-                    else:
-                        print(f"[ERROR] 删除失败！图片文件夹仍存在: {image_dir}")
-                else:
-                    print(f"[SKIP] 图片文件夹不存在，跳过删除: {image_dir}")
+        # Remove image directories
+        for key in self.meta.image_keys:
+            image_dir = self.root / self._get_image_file_path(ep_idx, key, frame_index=0).parent
+            if os.path.isdir(image_dir):
+                shutil.rmtree(image_dir)
 
-        # 处理音频文件
-        if len(self.meta.mic_keys) > 0:
-            print(f"[INFO] 正在处理音频文件 (keys: {self.meta.mic_keys})")
-            for key in self.meta.mic_keys:
-                audio_path = self.root / self.meta.get_audio_file_path(ep_idx, key)
-                if os.path.isfile(audio_path):
-                    print(f"[DEBUG] 删除音频文件: {audio_path}")
-                    os.remove(audio_path)
-                    # 验证删除结果
-                    if not os.path.exists(audio_path):
-                        print(f"[SUCCESS] 成功删除音频文件: {audio_path}")
-                    else:
-                        print(f"[ERROR] 删除失败！文件仍存在: {audio_path}")
-                else:
-                    print(f"[SKIP] 视频文件不存在，跳过删除: {audio_path}")
+        # Remove audio files
+        for key in self.meta.mic_keys:
+            audio_path = self.root / self.meta.get_audio_file_path(ep_idx, key)
+            if os.path.isfile(audio_path):
+                os.remove(audio_path)
 
-        # 处理数据文件
+        # Remove data file
         data_path = self.root / self.meta.get_data_file_path(ep_idx)
         if os.path.isfile(data_path):
-            print(f"[DEBUG] 删除数据文件: {data_path}")
             os.remove(data_path)
-            if not os.path.exists(data_path):
-                print(f"[SUCCESS] 成功删除数据文件: {data_path}")
-            else:
-                print(f"[ERROR] 删除失败！文件仍存在: {data_path}")
-        else:
-            print(f"[SKIP] 数据文件不存在，跳过删除: {data_path}")
 
-        # 最后移除元数据
-        print(f"[INFO] 即将从元数据中移除 ep_idx={ep_idx}")
+        # Remove metadata
         self.meta.remove_episode(ep_idx)
-        print(f"[SUCCESS] 剧集 {ep_idx} 已完全删除")
+        logging.info(f"[Dataset] Episode {ep_idx} removed")
 
     def _save_episode_table(self, episode_buffer: dict, episode_index: int) -> None:
+        import gc
+
         episode_dict = {key: episode_buffer[key] for key in self.hf_features}
         ep_dataset = datasets.Dataset.from_dict(episode_dict, features=self.hf_features, split="train")
-        ep_dataset = embed_images(ep_dataset)
-        self.hf_dataset = concatenate_datasets([self.hf_dataset, ep_dataset])
-        self.hf_dataset.set_transform(hf_transform_to_torch)
+        # MEMORY FIX: Disable image embedding on edge device collection.
+        # Storing binary image blobs in parquet is the primary cause of OOM.
+        # We store relative paths to raw PNG files instead.
+        # ep_dataset = embed_images(ep_dataset)
+
+        # MEMORY FIX: Don't accumulate episodes in memory during recording.
+        # Each episode is written to its own parquet file. Keeping all episodes
+        # in hf_dataset causes OOM after ~15-20 episodes.
+        # The hf_dataset will be reloaded from disk when needed for training.
+        # We only keep a minimal empty dataset structure for compatibility.
+        #
+        # Old code (causes OOM):
+        # self.hf_dataset = concatenate_datasets([self.hf_dataset, ep_dataset])
+        # self.hf_dataset.set_transform(hf_transform_to_torch)
+
         ep_data_path = self.root / self.meta.get_data_file_path(ep_index=episode_index)
         ep_data_path.parent.mkdir(parents=True, exist_ok=True)
         ep_dataset.to_parquet(ep_data_path)
+
+        # MEMORY FIX: Aggressive cleanup to prevent memory accumulation
+        # 1. Delete the dataset object
+        del ep_dataset
+        del episode_dict
+
+        # 2. Force Python garbage collection
+        gc.collect()
+
+        # 3. Try to release PyArrow memory pool (if available)
+        try:
+            import pyarrow as pa
+            pool = pa.default_memory_pool()
+            pool.release_unused()
+        except Exception:
+            pass
 
     def clear_episode_buffer(self) -> None:
         episode_index = self.episode_buffer["episode_index"]
@@ -1069,7 +1451,7 @@ class DoRobotDataset(torch.utils.data.Dataset):
         self.wait_audio_writer()
 
         if episode_index == 0 and self.meta.total_episodes == 0:
-            print(f"[WARNING] dorobot_dataset.py clear_episode_buffer(): 检测到 ep_idx=0，即将删除整个目录树: {self.root}")
+            logging.warning(f"[Dataset] Clearing buffer: removing entire directory {self.root}")
             shutil.rmtree(self.root)
         else:
             if self.image_writer is not None:
@@ -1112,9 +1494,79 @@ class DoRobotDataset(torch.utils.data.Dataset):
             self.image_writer = None
 
     def _wait_image_writer(self) -> None:
-        """Wait for asynchronous image writer to finish."""
+        """Wait for asynchronous image writer to finish ALL images."""
         if self.image_writer is not None:
             self.image_writer.wait_until_done()
+
+    def _wait_episode_images(self, episode_index: int, episode_length: int, timeout_s: float | None = None) -> None:
+        """
+        Wait for a specific episode's images to be written.
+
+        This method waits only for the images of the specified episode, not all images
+        in the queue. This is critical for async save to work correctly during recording.
+
+        Args:
+            episode_index: The episode index to wait for
+            episode_length: Expected number of frames in this episode
+            timeout_s: Maximum time to wait in seconds. If None, calculates dynamically
+                       based on episode length and number of cameras.
+        """
+        import time
+
+        if self.image_writer is None:
+            return
+
+        if episode_length == 0:
+            return
+
+        camera_keys = self.meta.camera_keys
+        if len(camera_keys) == 0:
+            return
+
+        # Calculate dynamic timeout if not specified
+        # Allow 0.5 seconds per image as a conservative estimate, with a minimum of 120 seconds
+        # For a 20 second recording at 30fps with 2 cameras: 600 frames * 2 cameras * 0.5s = 600 seconds
+        if timeout_s is None:
+            num_images = episode_length * len(camera_keys)
+            timeout_s = max(120.0, num_images * 0.5)
+
+        start_time = time.time()
+        poll_interval = 0.1  # Check every 100ms
+
+        logging.debug(f"[_wait_episode_images] Waiting for episode {episode_index} images ({episode_length} frames, {len(camera_keys)} cameras, timeout={timeout_s:.0f}s)")
+
+        while time.time() - start_time < timeout_s:
+            all_complete = True
+
+            for key in camera_keys:
+                img_dir = self._get_image_file_path(
+                    episode_index=episode_index, image_key=key, frame_index=0
+                ).parent
+
+                if not img_dir.is_dir():
+                    # Directory not created yet
+                    all_complete = False
+                    break
+
+                # Count PNG files in the directory
+                png_count = len(list(img_dir.glob("*.png")))
+                if png_count < episode_length:
+                    all_complete = False
+                    break
+
+            if all_complete:
+                elapsed = time.time() - start_time
+                logging.debug(f"[_wait_episode_images] Episode {episode_index} images ready (waited {elapsed:.2f}s)")
+                return
+
+            time.sleep(poll_interval)
+
+        # Timeout reached - log warning but continue anyway
+        elapsed = time.time() - start_time
+        logging.warning(
+            f"[_wait_episode_images] Timeout waiting for episode {episode_index} images "
+            f"after {elapsed:.1f}s. Proceeding with video encoding anyway."
+        )
 
     def encode_videos(self) -> None:
         """
@@ -1131,17 +1583,30 @@ class DoRobotDataset(torch.utils.data.Dataset):
         Note: `encode_video_frames` is a blocking call. Making it asynchronous shouldn't speedup encoding,
         since video encoding with ffmpeg is already using multithreading.
         """
+        import time
+
         video_paths = {}
+        num_videos = len(self.meta.video_keys)
+
+        if num_videos > 0:
+            logging.info(f"[VideoEncoder] Encoding {num_videos} videos for episode {episode_index}...")
+            start_time = time.time()
+
         for key in self.meta.video_keys:
             video_path = self.root / self.meta.get_video_file_path(episode_index, key)
             video_paths[key] = str(video_path)
             if video_path.is_file():
                 # Skip if video is already encoded. Could be the case when resuming data recording.
+                logging.debug(f"[VideoEncoder] Skipping {key} (already exists)")
                 continue
             img_dir = self._get_image_file_path(
                 episode_index=episode_index, image_key=key, frame_index=0
             ).parent
             encode_video_frames(img_dir, video_path, self.fps, overwrite=True)
+
+        if num_videos > 0:
+            elapsed = time.time() - start_time
+            logging.info(f"[VideoEncoder] Episode {episode_index} encoding complete ({elapsed:.1f}s)")
 
         return video_paths
     
@@ -1224,7 +1689,7 @@ class DoRobotDataset(torch.utils.data.Dataset):
 
         if image_writer_processes or image_writer_threads:
             obj.start_image_writer(image_writer_processes, image_writer_threads)
-        if len(robot.microphones) > 0:
+        if robot is not None and len(robot.microphones) > 0:
             obj.start_audio_writer(robot.microphones)
 
         # TODO(aliberts, rcadene, alexander-soare): Merge this with OnlineBuffer/DataBuffer
@@ -1238,3 +1703,187 @@ class DoRobotDataset(torch.utils.data.Dataset):
         obj.episode_data_index = None
         obj.video_backend = video_backend if video_backend is not None else "pyav"
         return obj
+
+class MultiDoRobotDataset(torch.utils.data.Dataset):
+    """A dataset consisting of multiple underlying `LeRobotDataset`s.
+
+    The underlying `LeRobotDataset`s are effectively concatenated, and this class adopts much of the API
+    structure of `LeRobotDataset`.
+    """
+
+    def __init__(
+        self,
+        repo_ids: list[str],
+        root: str | Path | None = None,
+        episodes: dict | None = None,
+        image_transforms: Callable | None = None,
+        delta_timestamps: dict[list[float]] | None = None,
+        tolerances_s: dict | None = None,
+        download_videos: bool = True,
+        video_backend: str | None = None,
+    ):
+        super().__init__()
+        self.repo_ids = repo_ids
+        self.root = Path(root) if root else DOROBOT_DATASET / repo_id
+        self.tolerances_s = tolerances_s if tolerances_s else dict.fromkeys(repo_ids, 0.0001)
+        # Construct the underlying datasets passing everything but `transform` and `delta_timestamps` which
+        # are handled by this class.
+        self._datasets = [
+            DoRobotDataset(
+                repo_id,
+                root=self.root / repo_id,
+                episodes=episodes[repo_id] if episodes else None,
+                image_transforms=image_transforms,
+                delta_timestamps=delta_timestamps,
+                tolerance_s=self.tolerances_s[repo_id],
+                download_videos=download_videos,
+                video_backend=video_backend,
+            )
+            for repo_id in repo_ids
+        ]
+
+        # Disable any data keys that are not common across all of the datasets. Note: we may relax this
+        # restriction in future iterations of this class. For now, this is necessary at least for being able
+        # to use PyTorch's default DataLoader collate function.
+        self.disabled_features = set()
+        intersection_features = set(self._datasets[0].features)
+        for ds in self._datasets:
+            intersection_features.intersection_update(ds.features)
+        if len(intersection_features) == 0:
+            raise RuntimeError(
+                "Multiple datasets were provided but they had no keys common to all of them. "
+                "The multi-dataset functionality currently only keeps common keys."
+            )
+        for repo_id, ds in zip(self.repo_ids, self._datasets, strict=True):
+            extra_keys = set(ds.features).difference(intersection_features)
+            logging.warning(
+                f"keys {extra_keys} of {repo_id} were disabled as they are not contained in all the "
+                "other datasets."
+            )
+            self.disabled_features.update(extra_keys)
+
+        self.image_transforms = image_transforms
+        self.delta_timestamps = delta_timestamps
+        # TODO(rcadene, aliberts): We should not perform this aggregation for datasets
+        # with multiple robots of different ranges. Instead we should have one normalization
+        # per robot.
+        self.stats = aggregate_stats([dataset.meta.stats for dataset in self._datasets])
+
+    @property
+    def repo_id_to_index(self):
+        """Return a mapping from dataset repo_id to a dataset index automatically created by this class.
+
+        This index is incorporated as a data key in the dictionary returned by `__getitem__`.
+        """
+        return {repo_id: i for i, repo_id in enumerate(self.repo_ids)}
+
+    @property
+    def repo_index_to_id(self):
+        """Return the inverse mapping if repo_id_to_index."""
+        return {v: k for k, v in self.repo_id_to_index}
+
+    @property
+    def fps(self) -> int:
+        """Frames per second used during data collection.
+
+        NOTE: Fow now, this relies on a check in __init__ to make sure all sub-datasets have the same info.
+        """
+        return self._datasets[0].meta.info["fps"]
+
+    @property
+    def video(self) -> bool:
+        """Returns True if this dataset loads video frames from mp4 files.
+
+        Returns False if it only loads images from png files.
+
+        NOTE: Fow now, this relies on a check in __init__ to make sure all sub-datasets have the same info.
+        """
+        return self._datasets[0].meta.info.get("video", False)
+
+    @property
+    def features(self) -> datasets.Features:
+        features = {}
+        for dataset in self._datasets:
+            features.update({k: v for k, v in dataset.hf_features.items() if k not in self.disabled_features})
+        return features
+
+    @property
+    def camera_keys(self) -> list[str]:
+        """Keys to access image and video stream from cameras."""
+        keys = []
+        for key, feats in self.features.items():
+            if isinstance(feats, (datasets.Image, VideoFrame)):
+                keys.append(key)
+        return keys
+
+    @property
+    def video_frame_keys(self) -> list[str]:
+        """Keys to access video frames that requires to be decoded into images.
+
+        Note: It is empty if the dataset contains images only,
+        or equal to `self.cameras` if the dataset contains videos only,
+        or can even be a subset of `self.cameras` in a case of a mixed image/video dataset.
+        """
+        video_frame_keys = []
+        for key, feats in self.features.items():
+            if isinstance(feats, VideoFrame):
+                video_frame_keys.append(key)
+        return video_frame_keys
+
+    @property
+    def num_frames(self) -> int:
+        """Number of samples/frames."""
+        return sum(d.num_frames for d in self._datasets)
+
+    @property
+    def num_episodes(self) -> int:
+        """Number of episodes."""
+        return sum(d.num_episodes for d in self._datasets)
+
+    @property
+    def tolerance_s(self) -> float:
+        """Tolerance in seconds used to discard loaded frames when their timestamps
+        are not close enough from the requested frames. It is only used when `delta_timestamps`
+        is provided or when loading video frames from mp4 files.
+        """
+        # 1e-4 to account for possible numerical error
+        return 1 / self.fps - 1e-4
+
+    def __len__(self):
+        return self.num_frames
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        if idx >= len(self):
+            raise IndexError(f"Index {idx} out of bounds.")
+        # Determine which dataset to get an item from based on the index.
+        start_idx = 0
+        dataset_idx = 0
+        for dataset in self._datasets:
+            if idx >= start_idx + dataset.num_frames:
+                start_idx += dataset.num_frames
+                dataset_idx += 1
+                continue
+            break
+        else:
+            raise AssertionError("We expect the loop to break out as long as the index is within bounds.")
+        item = self._datasets[dataset_idx][idx - start_idx]
+        item["dataset_index"] = torch.tensor(dataset_idx)
+        for data_key in self.disabled_features:
+            if data_key in item:
+                del item[data_key]
+
+        return item
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}(\n"
+            f"  Repository IDs: '{self.repo_ids}',\n"
+            f"  Number of Samples: {self.num_frames},\n"
+            f"  Number of Episodes: {self.num_episodes},\n"
+            f"  Type: {'video (.mp4)' if self.video else 'image (.png)'},\n"
+            f"  Recorded Frames per Second: {self.fps},\n"
+            f"  Camera Keys: {self.camera_keys},\n"
+            f"  Video Frame Keys: {self.video_frame_keys if self.video else 'N/A'},\n"
+            f"  Transformations: {self.image_transforms},\n"
+            f")"
+        )

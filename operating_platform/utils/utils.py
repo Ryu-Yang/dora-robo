@@ -11,12 +11,58 @@ import numpy as np
 import torch
 
 
+def inside_slurm():
+    """Check whether the python process was launched through slurm"""
+    # TODO(rcadene): return False for interactive mode `--pty bash`
+    return "SLURM_JOB_ID" in os.environ
+
+def format_big_number(num, precision=0):
+    suffixes = ["", "K", "M", "B", "T", "Q"]
+    divisor = 1000.0
+
+    for suffix in suffixes:
+        if abs(num) < divisor:
+            return f"{num:.{precision}f}{suffix}"
+        num /= divisor
+
+    return num
+
+# class CustomFormatter(logging.Formatter):
+#     """自定义日志格式化器"""
+#     def format(self, record):
+#         dt = datetime.now().strftime("%Y-%m-%d %H:%M:%S")  # 可改为 datetime.utcnow() 或带时区时间
+#         fnameline = f"{record.pathname}:{record.lineno}"
+#         return f"{record.levelname} {dt} {fnameline[-15:]:>15} {record.msg}"
+
+# ANSI 转义码（用于终端颜色）
+RESET = "\033[0m"
+RED = "\033[31m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+BLUE = "\033[34m"
+MAGENTA = "\033[35m"
+CYAN = "\033[36m"
+WHITE = "\033[37m"
+BOLD_RED = "\033[1;31m"
+
+
 class CustomFormatter(logging.Formatter):
-    """自定义日志格式化器"""
+    """自定义日志格式化器，支持颜色输出"""
+
+    FORMAT = "%(asctime)s | %(name)s | %(levelname)s | %(message)s"
+
+    FORMATS = {
+        logging.DEBUG: CYAN + FORMAT + RESET,
+        logging.INFO: GREEN + FORMAT + RESET,
+        logging.WARNING: YELLOW + FORMAT + RESET,
+        logging.ERROR: RED + FORMAT + RESET,
+        logging.CRITICAL: BOLD_RED + FORMAT + RESET,
+    }
+
     def format(self, record):
-        dt = datetime.now().strftime("%Y-%m-%d %H:%M:%S")  # 可改为 datetime.utcnow() 或带时区时间
-        fnameline = f"{record.pathname}:{record.lineno}"
-        return f"{record.levelname} {dt} {fnameline[-15:]:>15} {record.msg}"
+        log_fmt = self.FORMATS.get(record.levelno)
+        formatter = logging.Formatter(log_fmt, datefmt="%Y-%m-%d %H:%M:%S")
+        return formatter.format(record)
 
 def init_logging(level=logging.DEBUG, force=False):
     """
@@ -47,7 +93,7 @@ def auto_select_torch_device() -> torch.device:
         logging.info("Cuda backend detected, using cuda.")
         return torch.device("cuda")
     elif torch.backends.mps.is_available():
-        logging.info("Metal backend detected, using cuda.")
+        logging.info("Metal backend detected, using mps.")
         return torch.device("mps")
     else:
         logging.warning("No accelerated backend detected. Using default cpu, this will be slow.")
@@ -224,32 +270,131 @@ def capture_timestamp_utc():
     return datetime.now(timezone.utc)
 
 
-def say(text, blocking=False):
+def _say_edge_tts(text, blocking=False, voice="zh-CN-XiaoxiaoNeural"):
+    """
+    Use edge-tts for natural-sounding Chinese TTS.
+    Requires: pip install edge-tts
+    Requires internet connection.
+    """
+    import tempfile
+    import shutil
+
+    # Check if edge-tts is available
+    try:
+        import edge_tts
+    except ImportError:
+        return False
+
+    # Check if we have a player available
+    player = None
+    for p in ["mpv", "ffplay", "aplay"]:
+        if shutil.which(p):
+            player = p
+            break
+
+    if not player:
+        return False
+
+    try:
+        # Generate audio to temp file
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
+            temp_path = f.name
+
+        # Use edge-tts CLI (simpler than async API)
+        gen_cmd = ["edge-tts", "--voice", voice, "--text", text, "--write-media", temp_path]
+        result = subprocess.run(gen_cmd, capture_output=True, timeout=10)
+
+        if result.returncode != 0:
+            os.unlink(temp_path)
+            return False
+
+        # Play the audio
+        if player == "mpv":
+            play_cmd = ["mpv", "--no-video", "--really-quiet", temp_path]
+        elif player == "ffplay":
+            play_cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", temp_path]
+        else:  # aplay - need to convert mp3 to wav first
+            os.unlink(temp_path)
+            return False  # aplay doesn't support mp3
+
+        if blocking:
+            subprocess.run(play_cmd, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            os.unlink(temp_path)
+        else:
+            # Non-blocking: spawn process and let it clean up
+            def play_and_cleanup():
+                subprocess.run(play_cmd, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+                try:
+                    os.unlink(temp_path)
+                except:
+                    pass
+
+            import threading
+            t = threading.Thread(target=play_and_cleanup, daemon=True)
+            t.start()
+
+        return True
+    except Exception:
+        return False
+
+
+def say(text, blocking=False, lang="zh"):
+    """
+    Text-to-speech function with Chinese language support.
+
+    For natural Chinese speech, uses edge-tts (Microsoft neural TTS).
+    Falls back to espeak-ng if edge-tts is not available.
+
+    Args:
+        text: Text to speak
+        blocking: If True, wait for speech to complete
+        lang: Language code ("zh" for Chinese, "en" for English)
+    """
     system = platform.system()
 
     if system == "Darwin":
-        cmd = ["say", text]
+        # macOS: Use Chinese voice Ting-Ting for zh, default for en
+        if lang == "zh":
+            cmd = ["say", "-v", "Ting-Ting", text]
+        else:
+            cmd = ["say", text]
 
     elif system == "Linux":
-        cmd = ["spd-say", text]
-        if blocking:
-            cmd.append("--wait")
+        if lang == "zh":
+            # Try edge-tts first for natural-sounding Chinese
+            # Voices: zh-CN-XiaoxiaoNeural (female), zh-CN-YunxiNeural (male)
+            if _say_edge_tts(text, blocking, voice="zh-CN-XiaoxiaoNeural"):
+                return
+            # Fallback to espeak-ng (robotic but works offline)
+            cmd = ["espeak-ng", "-v", "cmn", "-s", "130", text]
+        else:
+            cmd = ["spd-say", text]
+            if blocking:
+                cmd.append("--wait")
 
     elif system == "Windows":
+        # Windows: PowerShell with SpeechSynthesizer (auto-detects Chinese)
+        escaped_text = text.replace("'", "''")
         cmd = [
             "PowerShell",
             "-Command",
             "Add-Type -AssemblyName System.Speech; "
-            f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{text}')",
+            f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{escaped_text}')",
         ]
 
     else:
         raise RuntimeError("Unsupported operating system for text-to-speech.")
 
-    if blocking:
-        subprocess.run(cmd, check=True)
-    else:
-        subprocess.Popen(cmd, creationflags=subprocess.CREATE_NO_WINDOW if system == "Windows" else 0)
+    try:
+        if blocking:
+            subprocess.run(cmd, check=True, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(cmd, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        if system == "Linux" and lang == "zh":
+            logging.warning("espeak-ng not found for Chinese TTS")
+    except Exception as e:
+        logging.warning(f"TTS failed: {e}")
 
 
 def log_say(text, play_sounds, blocking=False):

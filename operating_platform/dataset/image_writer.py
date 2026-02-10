@@ -69,6 +69,7 @@ def image_array_to_pil_image(image_array: np.ndarray, range_check: bool = True) 
 
 
 def write_image(image: np.ndarray | PIL.Image.Image, fpath: Path):
+    import logging
     try:
         if isinstance(image, np.ndarray):
             img = image_array_to_pil_image(image)
@@ -78,7 +79,9 @@ def write_image(image: np.ndarray | PIL.Image.Image, fpath: Path):
             raise TypeError(f"Unsupported image type: {type(image)}")
         img.save(fpath)
     except Exception as e:
-        print(f"Error writing image {fpath}: {e}")
+        # Log error with full traceback for debugging
+        import traceback
+        logging.error(f"[ImageWriter] Failed to write image {fpath}: {e}\n{traceback.format_exc()}")
 
 
 def worker_thread_loop(queue: queue.Queue):
@@ -116,6 +119,11 @@ class AsyncImageWriter:
     The optimal number of processes and threads depends on your computer capabilities.
     We advise to use 4 threads per camera with 0 processes. If the fps is not stable, try to increase or lower
     the number of threads. If it is still not stable, try to use 1 subprocess, or more.
+
+    REVERTED (v0.2.128): Back to unbounded queue to preserve recording timing consistency.
+    Bounded queue (v0.2.123) caused blocking which disrupted action-observation timing,
+    leading to degraded inference quality. Memory management is now handled by
+    auto-stop based on system memory monitoring in the recording loop.
     """
 
     def __init__(self, num_processes: int = 0, num_threads: int = 1):
@@ -130,7 +138,8 @@ class AsyncImageWriter:
             raise ValueError("Number of threads and processes must be greater than zero.")
 
         if self.num_processes == 0:
-            # Use threading
+            # Use threading with UNBOUNDED queue to preserve recording timing
+            # Memory is managed by auto-stop in recording loop
             self.queue = queue.Queue()
             for _ in range(self.num_threads):
                 t = threading.Thread(target=worker_thread_loop, args=(self.queue,))
@@ -138,7 +147,7 @@ class AsyncImageWriter:
                 t.start()
                 self.threads.append(t)
         else:
-            # Use multiprocessing
+            # Use multiprocessing with UNBOUNDED queue
             self.queue = multiprocessing.JoinableQueue()
             for _ in range(self.num_processes):
                 p = multiprocessing.Process(target=worker_process, args=(self.queue, self.num_threads))
@@ -150,7 +159,13 @@ class AsyncImageWriter:
         if isinstance(image, torch.Tensor):
             # Convert tensor to numpy array to minimize main process time
             image = image.cpu().numpy()
+
+        # Unbounded queue - never blocks, memory managed by auto-stop in recording loop
         self.queue.put((image, fpath))
+
+    def get_queue_size(self) -> int:
+        """Get current queue size for memory monitoring."""
+        return self.queue.qsize()
 
     def wait_until_done(self):
         self.queue.join()

@@ -18,13 +18,13 @@ from typing import Sequence
 
 import draccus
 
-from operating_platform.robot.robots.com_configs.cameras import (
+from operating_platform.config.cameras import (
     CameraConfig,
     IntelRealSenseCameraConfig,
     OpenCVCameraConfig,
 )
 
-from operating_platform.robot.robots.com_configs.motors import (
+from operating_platform.config.motors import (
     PikaMotorsBusConfig,
     PiperMotorsBusConfig,
     DynamixelMotorsBusConfig,
@@ -472,6 +472,64 @@ class PikaV1RobotConfig(RobotConfig):
         }
     )
 
+
+@RobotConfig.register_subclass("piper_uarm")
+@dataclass
+class PiperUArmRobotConfig(ManipulatorRobotConfig):
+    leader_arms: dict[str, MotorsBusConfig] = field(
+        default_factory=lambda: {
+            "main": FeetechMotorsBusConfig(
+                port="/dev/ttyUSB0",
+                motors={
+                    "joint_1": [1, "sts3215"],
+                    "joint_2": [2, "sts3215"],
+                    "joint_3": [3, "sts3215"],
+                    "joint_4": [4, "sts3215"],
+                    "joint_5": [5, "sts3215"],
+                    "joint_6": [6, "sts3215"],
+                    "gripper": [7, "sts3215"],
+                },
+            ),
+        }
+    )
+
+    follower_arms: dict[str, MotorsBusConfig] = field(
+        default_factory=lambda: {
+            "main": PiperMotorsBusConfig(
+                port="can_left",
+                motors={
+                    "joint_1": [1, "piper-motor"],
+                    "joint_2": [2, "piper-motor"],
+                    "joint_3": [3, "piper-motor"],
+                    "joint_4": [4, "piper-motor"],
+                    "joint_5": [5, "piper-motor"],
+                    "joint_6": [6, "piper-motor"],
+                    "gripper": [7, "piper-gripper"],
+                },
+            ),
+        }
+    )
+
+    cameras: dict[str, CameraConfig] = field(
+        default_factory=lambda: {
+            "image_top": OpenCVCameraConfig(
+                camera_index=0,
+                fps=30,
+                width=640,
+                height=480,
+            ),
+            "image_wrist": OpenCVCameraConfig(
+                camera_index=1,
+                fps=30,
+                width=640,
+                height=480,
+            ),
+        }
+    )
+
+    use_videos: bool = True
+
+
 @RobotConfig.register_subclass("so101")
 @dataclass
 class SO101RobotConfig(ManipulatorRobotConfig):
@@ -487,14 +545,26 @@ class SO101RobotConfig(ManipulatorRobotConfig):
                 port="/dev/ttyACM0",
                 motors={
                     # name: (index, model)
-                    "shoulder_pan": [1, "sts3215"],
-                    "shoulder_lift": [2, "sts3215"],
-                    "elbow_flex": [3, "sts3215"],
-                    "wrist_flex": [4, "sts3215"],
-                    "wrist_roll": [5, "sts3215"],
-                    "gripper": [6, "sts3215"],
+                    "joint_shoulder_pan": [1, "sts3215"],
+                    "joint_shoulder_lift": [2, "sts3215"],
+                    "joint_elbow_flex": [3, "sts3215"],
+                    "joint_wrist_flex": [4, "sts3215"],
+                    "joint_wrist_roll": [5, "sts3215"],
+                    "joint_gripper": [6, "sts3215"],
                 },
             ),
+            # "second": FeetechMotorsBusConfig(
+            #     port="/dev/ttyACM2",
+            #     motors={
+            #         # name: (index, model)
+            #         "joint_shoulder_pan": [1, "sts3215"],
+            #         "joint_shoulder_lift": [2, "sts3215"],
+            #         "joint_elbow_flex": [3, "sts3215"],
+            #         "joint_wrist_flex": [4, "sts3215"],
+            #         "joint_wrist_roll": [5, "sts3215"],
+            #         "joint_gripper": [6, "sts3215"],
+            #     },
+            # ),
         }
     )
 
@@ -504,12 +574,94 @@ class SO101RobotConfig(ManipulatorRobotConfig):
                 port="/dev/ttyACM1",
                 motors={
                     # name: (index, model)
-                    "shoulder_pan": [1, "sts3215"],
-                    "shoulder_lift": [2, "sts3215"],
-                    "elbow_flex": [3, "sts3215"],
-                    "wrist_flex": [4, "sts3215"],
-                    "wrist_roll": [5, "sts3215"],
-                    "gripper": [6, "sts3215"],
+                    "joint_shoulder_pan": [1, "sts3215"],
+                    "joint_shoulder_lift": [2, "sts3215"],
+                    "joint_elbow_flex": [3, "sts3215"],
+                    "joint_wrist_flex": [4, "sts3215"],
+                    "joint_wrist_roll": [5, "sts3215"],
+                    "joint_gripper": [6, "sts3215"],
+                },
+            ),
+            # "second": FeetechMotorsBusConfig(
+            #     port="/dev/ttyACM3",
+            #     motors={
+            #         # name: (index, model)
+            #         "joint_shoulder_pan": [1, "sts3215"],
+            #         "joint_shoulder_lift": [2, "sts3215"],
+            #         "joint_elbow_flex": [3, "sts3215"],
+            #         "joint_wrist_flex": [4, "sts3215"],
+            #         "joint_wrist_roll": [5, "sts3215"],
+            #         "joint_gripper": [6, "sts3215"],
+            #     },
+            # ),
+        }
+    )
+
+    cameras: dict[str, CameraConfig] = field(
+        default_factory=lambda: {
+            "image_top": OpenCVCameraConfig(
+                camera_index=0,
+                fps=30,
+                width=640,
+                height=480,
+            ),
+            "image_wrist": OpenCVCameraConfig(
+                camera_index=1,
+                fps=30,
+                width=640,
+                height=480,
+            ),
+            # "image_wrist2": OpenCVCameraConfig(
+            #     camera_index=4,
+            #     fps=30,
+            #     width=640,
+            #     height=480,
+            # ),
+        }
+    )
+
+    use_videos: bool = True
+
+    microphones: dict[str, int] = field(
+        default_factory=lambda: {
+            # "audio_right": 2,
+            # "audio_left": 4,
+        }
+    )
+
+
+@RobotConfig.register_subclass("piper_v1")
+@dataclass
+class PiperV1RobotConfig(ManipulatorRobotConfig):
+    leader_arms: dict[str, MotorsBusConfig] = field(
+        default_factory=lambda: {
+            "main": PiperMotorsBusConfig(
+                port="can_right",
+                motors={
+                    "joint_1": [1, "piper-motor"],
+                    "joint_2": [2, "piper-motor"],
+                    "joint_3": [3, "piper-motor"],
+                    "joint_4": [4, "piper-motor"],
+                    "joint_5": [5, "piper-motor"],
+                    "joint_6": [6, "piper-motor"],
+                    "gripper": [7, "piper-gripper"],
+                },
+            ),
+        }
+    )
+
+    follower_arms: dict[str, MotorsBusConfig] = field(
+        default_factory=lambda: {
+            "main": PiperMotorsBusConfig(
+                port="can_left",
+                motors={
+                    "joint_1": [1, "piper-motor"],
+                    "joint_2": [2, "piper-motor"],
+                    "joint_3": [3, "piper-motor"],
+                    "joint_4": [4, "piper-motor"],
+                    "joint_5": [5, "piper-motor"],
+                    "joint_6": [6, "piper-motor"],
+                    "gripper": [7, "piper-gripper"],
                 },
             ),
         }
@@ -524,7 +676,7 @@ class SO101RobotConfig(ManipulatorRobotConfig):
                 height=480,
             ),
             "image_wrist": OpenCVCameraConfig(
-                camera_index=0,
+                camera_index=1,
                 fps=30,
                 width=640,
                 height=480,
@@ -534,9 +686,6 @@ class SO101RobotConfig(ManipulatorRobotConfig):
 
     use_videos: bool = True
 
-    microphones: dict[str, int] = field(
-        default_factory=lambda: {
-            # "audio_right": 2,
-            # "audio_left": 4,
-        }
-    )
+
+
+

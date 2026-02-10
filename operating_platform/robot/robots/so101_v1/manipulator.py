@@ -1,5 +1,6 @@
 import pickle
 import time
+import struct
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 import os
@@ -10,9 +11,11 @@ import json
 import numpy as np
 import torch
 
+from typing import Any, Optional, Callable
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from functools import cache
+from functools import cached_property
 
 import threading
 import cv2
@@ -21,11 +24,159 @@ import zmq
 
 from operating_platform.robot.robots.utils import RobotDeviceNotConnectedError
 from operating_platform.robot.robots.configs import SO101RobotConfig
-from operating_platform.robot.robots.com_configs.cameras import CameraConfig, OpenCVCameraConfig
+from operating_platform.config.cameras import CameraConfig, OpenCVCameraConfig
 
 from operating_platform.robot.robots.camera import Camera
-from operating_platform.robot.robots.pika_v1.pika_trans_visual_dual import Transformer
 
+
+# =============================================================================
+# Zenoh Distributed Mode Support
+# =============================================================================
+
+# Check if Zenoh distributed mode is enabled
+ZENOH_LEADER_ENDPOINT = os.getenv("ZENOH_LEADER_ENDPOINT")
+ZENOH_SYSTEM_ID = os.getenv("DOROBOT_SYSTEM_ID", "so101")
+
+# Zenoh message format constants
+JOINT_MSG_FORMAT = '<QI6fB'  # timestamp(u64) + sequence(u32) + positions(6xf32) + flags(u8)
+JOINT_MSG_SIZE = struct.calcsize(JOINT_MSG_FORMAT)
+
+
+class ZenohLeaderSubscriber:
+    """
+    Zenoh subscriber for receiving leader joint positions in distributed mode.
+
+    When ZENOH_LEADER_ENDPOINT is set, the follower receives leader arm
+    positions over the network instead of from local DORA/ZeroMQ.
+    """
+
+    def __init__(self, endpoint: str, system_id: str = "so101"):
+        self.endpoint = endpoint
+        self.system_id = system_id
+        self._session = None
+        self._subscriber = None
+
+        # Latest received data (thread-safe via GIL for simple assignments)
+        self._last_positions: Optional[np.ndarray] = None
+        self._last_timestamp: int = 0
+        self._last_sequence: int = 0
+        self._connected = False
+
+        # Connection monitoring
+        self._heartbeat_timeout_s = 3.0
+        self._last_heartbeat_time = 0
+
+    def connect(self) -> bool:
+        """Initialize Zenoh and subscribe to leader joint topic."""
+        try:
+            import zenoh
+        except ImportError:
+            print("[Zenoh] ERROR: zenoh not installed. Install with: pip install eclipse-zenoh")
+            return False
+
+        try:
+            # Normalize endpoint format: convert tcp://host:port to tcp/host:port
+            endpoint = self.endpoint
+            if "://" in endpoint:
+                endpoint = endpoint.replace("://", "/")
+
+            # Configure Zenoh
+            zenoh_config = zenoh.Config()
+            zenoh_config.insert_json5(
+                "connect/endpoints",
+                json.dumps([endpoint])
+            )
+            # Enable multicast scouting for peer discovery
+            zenoh_config.insert_json5("scouting/multicast/enabled", "true")
+
+            # Open session
+            print(f"[Zenoh] Connecting to leader at {endpoint}...")
+            self._session = zenoh.open(zenoh_config)
+
+            # Subscribe to leader joint state
+            topic = f"dorobot/{self.system_id}/leader/joint"
+            self._subscriber = self._session.declare_subscriber(
+                topic,
+                self._on_leader_joint
+            )
+
+            print(f"[Zenoh] Subscribed to: {topic}")
+            self._connected = True
+            return True
+
+        except Exception as e:
+            print(f"[Zenoh] Failed to connect: {e}")
+            return False
+
+    def _on_leader_joint(self, sample):
+        """Callback when leader joint data is received - forwards immediately to follower."""
+        global socket_joint, _zmq_initialized
+        try:
+            data = sample.payload.to_bytes()
+            if len(data) != JOINT_MSG_SIZE:
+                print(f"[Zenoh] Invalid message size: {len(data)} (expected {JOINT_MSG_SIZE})")
+                return
+
+            unpacked = struct.unpack(JOINT_MSG_FORMAT, data)
+            timestamp_ns = unpacked[0]
+            sequence = unpacked[1]
+            positions = list(unpacked[2:8])
+            flags = unpacked[8]
+
+            # Update latest data
+            self._last_positions = np.array(positions, dtype=np.float32)
+            self._last_timestamp = timestamp_ns
+            self._last_sequence = sequence
+            self._last_heartbeat_time = time.time()
+
+            # CRITICAL: Forward to follower arm immediately via ZeroMQ
+            # This ensures real-time teleoperation without waiting for teleop_step()
+            if _zmq_initialized and socket_joint is not None:
+                try:
+                    buffer_bytes = self._last_positions.tobytes()
+                    socket_joint.send_multipart([
+                        b"action_joint_main_leader",
+                        buffer_bytes
+                    ], flags=zmq.NOBLOCK)
+                except zmq.Again:
+                    pass  # Socket busy, skip this frame
+
+            # Calculate and log latency periodically
+            if sequence % 300 == 0:  # Every 10 seconds at 30Hz
+                latency_ms = (time.time_ns() - timestamp_ns) / 1_000_000
+                print(f"[Zenoh] seq={sequence}, latency={latency_ms:.1f}ms, pos={self._last_positions}")
+
+        except Exception as e:
+            print(f"[Zenoh] Error parsing message: {e}")
+
+    def get_leader_positions(self) -> Optional[np.ndarray]:
+        """Get latest leader positions (or None if no data received yet)."""
+        return self._last_positions
+
+    def is_leader_connected(self) -> bool:
+        """Check if we're receiving data from the leader."""
+        if not self._connected:
+            return False
+        return (time.time() - self._last_heartbeat_time) < self._heartbeat_timeout_s
+
+    def disconnect(self) -> None:
+        """Disconnect from Zenoh."""
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception as e:
+                print(f"[Zenoh] Error during disconnect: {e}")
+            self._session = None
+        self._connected = False
+
+
+# Global Zenoh subscriber instance (only initialized if ZENOH_LEADER_ENDPOINT is set)
+_zenoh_subscriber: Optional[ZenohLeaderSubscriber] = None
+
+
+# =============================================================================
+# ZeroMQ Local Mode (Original Implementation)
+# =============================================================================
 
 ipc_address_image = "ipc:///tmp/dora-zeromq-so101-image"
 ipc_address_joint = "ipc:///tmp/dora-zeromq-so101-joint"
@@ -37,19 +188,83 @@ lock = threading.Lock()  # 线程锁
 running_recv_image_server = True
 running_recv_joint_server = True
 
-zmq_context = zmq.Context()
+# Connection state tracking
+_image_connected = False
+_joint_connected = False
 
-socket_image = zmq_context.socket(zmq.PAIR)
-socket_image.connect(ipc_address_image)
-socket_image.setsockopt(zmq.RCVTIMEO, 2000)
+# ZeroMQ context and sockets (initialized lazily, cleaned up on disconnect)
+zmq_context = None
+socket_image = None
+socket_joint = None
+_zmq_initialized = False
 
-socket_joint = zmq_context.socket(zmq.PAIR)
-socket_joint.connect(ipc_address_joint)
-socket_joint.setsockopt(zmq.RCVTIMEO, 2000)
+
+def _init_zmq():
+    """Initialize ZeroMQ sockets (lazy initialization)."""
+    global zmq_context, socket_image, socket_joint, _zmq_initialized
+
+    if _zmq_initialized:
+        return
+
+    zmq_context = zmq.Context()
+
+    socket_image = zmq_context.socket(zmq.PAIR)
+    socket_image.connect(ipc_address_image)
+    socket_image.setsockopt(zmq.RCVTIMEO, 2000)
+
+    socket_joint = zmq_context.socket(zmq.PAIR)
+    socket_joint.connect(ipc_address_joint)
+    socket_joint.setsockopt(zmq.RCVTIMEO, 2000)
+
+    _zmq_initialized = True
+    print("[SO101] ZeroMQ sockets initialized")
+
+
+def _cleanup_zmq():
+    """Clean up ZeroMQ sockets and context."""
+    global zmq_context, socket_image, socket_joint, _zmq_initialized
+    global _image_connected, _joint_connected
+
+    if not _zmq_initialized:
+        return
+
+    try:
+        if socket_image is not None:
+            socket_image.close(linger=0)
+            socket_image = None
+        if socket_joint is not None:
+            socket_joint.close(linger=0)
+            socket_joint = None
+        if zmq_context is not None:
+            zmq_context.term()
+            zmq_context = None
+
+        _zmq_initialized = False
+        _image_connected = False
+        _joint_connected = False
+        print("[SO101] ZeroMQ sockets cleaned up")
+    except Exception as e:
+        print(f"[SO101] Error cleaning up ZeroMQ: {e}")
+
+def so101_zmq_send(event_id, buffer, wait_time_s):
+    buffer_bytes = buffer.tobytes()
+    print(f"zmq send event_id:{event_id}, value:{buffer}")
+    try:
+        socket_joint.send_multipart([
+            event_id.encode('utf-8'),
+            buffer_bytes
+        ], flags=zmq.NOBLOCK)
+    except zmq.Again:
+        pass
+    time.sleep(wait_time_s)
 
 def recv_image_server():
     """接收数据线程"""
+    global _image_connected
     while running_recv_image_server:
+        if socket_image is None:
+            time.sleep(0.1)
+            continue
         try:
             message_parts = socket_image.recv_multipart()
             if len(message_parts) < 2:
@@ -59,9 +274,11 @@ def recv_image_server():
             buffer_bytes = message_parts[1]
             metadata = json.loads(message_parts[2].decode('utf-8'))
 
-            # print(f"Received event_id = {event_id}")
-            # print(f"len(message_parts) = {len(message_parts)}")
-            
+            # Mark as connected on first successful receive
+            if not _image_connected:
+                _image_connected = True
+                print("[SO101] Camera data stream connected")
+
             if 'image' in event_id:
                 # 解码图像
                 img_array = np.frombuffer(buffer_bytes, dtype=np.uint8)
@@ -83,25 +300,29 @@ def recv_image_server():
                 elif encoding in ["jpeg", "jpg", "jpe", "bmp", "webp", "png"]:
                     channels = 3
                     frame = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
-                
+
                 frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                
+
                 if frame is not None:
                     with lock:
                         # print(f"Received event_id = {event_id}")
                         recv_images[event_id] = frame
 
         except zmq.Again:
-            print(f"SO101 Image Received Timeout")
+            # Timeout waiting for data, silently continue
             continue
         except Exception as e:
-            print("recv image error:", e)
+            print("[SO101] recv image error:", e)
             break
 
 
 def recv_joint_server():
     """接收数据线程"""
+    global _joint_connected
     while running_recv_joint_server:
+        if socket_joint is None:
+            time.sleep(0.1)
+            continue
         try:
             message_parts = socket_joint.recv_multipart()
             if len(message_parts) < 2:
@@ -109,6 +330,11 @@ def recv_joint_server():
 
             event_id = message_parts[0].decode('utf-8')
             buffer_bytes = message_parts[1]
+
+            # Mark as connected on first successful receive
+            if not _joint_connected:
+                _joint_connected = True
+                print("[SO101] Joint data stream connected")
 
             if 'joint' in event_id:
                 joint_array = np.frombuffer(buffer_bytes, dtype=np.float32)
@@ -120,10 +346,10 @@ def recv_joint_server():
                         recv_joint[event_id] = joint_array
 
         except zmq.Again:
-            print(f"SO101 Joint Received Timeout")
+            # Timeout waiting for data, silently continue
             continue
         except Exception as e:
-            print("recv joint error:", e)
+            print("[SO101] recv joint error:", e)
             break
 
 
@@ -175,6 +401,8 @@ def make_cameras_from_configs(camera_configs: dict[str, CameraConfig]) -> list[C
 
 class SO101Manipulator:
     def __init__(self, config: SO101RobotConfig):
+        global _zenoh_subscriber
+
         self.config = config
         self.robot_type = self.config.type
 
@@ -182,30 +410,75 @@ class SO101Manipulator:
 
         self.microphones = self.config.microphones
 
+        # Leader arms - always configure (needed for send_action() in inference mode)
+        # Note: In inference mode, we skip waiting for leader arm DATA in connect(),
+        # but we still need the leader_arms config for action key matching
         self.leader_arms = {}
         self.leader_arms['main_leader'] = self.config.leader_arms["main"]
+        # self.leader_arms['second_leader'] = self.config.leader_arms["second"]
 
+        # Follower arms - required
         self.follower_arms = {}
         self.follower_arms['main_follower'] = self.config.follower_arms["main"]
+        # self.follower_arms['second_follower'] = self.config.follower_arms["second"]
 
         self.cameras = make_cameras_from_configs(self.config.cameras)
-        
+
         self.connect_excluded_cameras = ["image_pika_pose"]
+
+        # Check for distributed mode (leader on different PC via Zenoh)
+        self.use_zenoh_leader = ZENOH_LEADER_ENDPOINT is not None
+        if self.use_zenoh_leader:
+            print(f"[SO101] Distributed mode: Leader via Zenoh at {ZENOH_LEADER_ENDPOINT}")
+            _zenoh_subscriber = ZenohLeaderSubscriber(
+                endpoint=ZENOH_LEADER_ENDPOINT,
+                system_id=ZENOH_SYSTEM_ID
+            )
+        else:
+            print("[SO101] Local mode: Leader via ZeroMQ/DORA")
 
         self.recv_image_thread = threading.Thread(target=recv_image_server, daemon=True)
         self.recv_image_thread.start()
 
-        self.recv_joint_thread = threading.Thread(target=recv_joint_server, daemon=True)
-        self.recv_joint_thread.start()
+        # Only start ZeroMQ joint receiver if not using Zenoh for leader
+        if not self.use_zenoh_leader:
+            self.recv_joint_thread = threading.Thread(target=recv_joint_server, daemon=True)
+            self.recv_joint_thread.start()
+        else:
+            # Still need to receive follower joint data via ZeroMQ
+            self.recv_joint_thread = threading.Thread(target=recv_joint_server, daemon=True)
+            self.recv_joint_thread.start()
 
-        
+
         self.is_connected = False
         self.logs = {}
 
 
 
-    def get_motor_names(self, arm: dict[str, dict]) -> list:
-        return [f"{arm}_{motor}" for arm, bus in arm.items() for motor in bus.motors.items()]
+    def get_motor_names(self, arms: dict[str, dict]) -> list:
+        return [f"{arm}_{motor}" for arm, bus in arms.items() for motor in bus.motors]
+    
+    @property
+    def _leader_motors_ft(self) -> dict[str, type]:
+        return {f"{arm}_{motor}.pos": float for arm, bus in self.leader_arms.items() for motor in bus.motors}
+    
+    @property
+    def _follower_motors_ft(self) -> dict[str, type]:
+        return {f"{arm}_{motor}.pos": float for arm, bus in self.follower_arms.items() for motor in bus.motors}
+
+    @property
+    def _cameras_ft(self) -> dict[str, tuple]:
+        return {
+            cam: (self.config.cameras[cam].height, self.config.cameras[cam].width, 3) for cam in self.cameras
+        }
+
+    @cached_property
+    def observation_features(self) -> dict[str, type | tuple]:
+        return {**self._follower_motors_ft, **self._cameras_ft}
+
+    @cached_property
+    def action_features(self) -> dict[str, type]:
+        return self._leader_motors_ft
 
     @property
     def camera_features(self) -> dict:
@@ -249,8 +522,53 @@ class SO101Manipulator:
         }
     
     def connect(self):
+        global _zenoh_subscriber
+
+        # Initialize ZeroMQ sockets (lazy initialization)
+        _init_zmq()
+
+        # Connect to Zenoh if in distributed mode
+        if self.use_zenoh_leader and _zenoh_subscriber is not None:
+            print("[SO101] Connecting to remote leader via Zenoh...")
+            if not _zenoh_subscriber.connect():
+                print("[SO101] WARNING: Failed to connect to Zenoh leader, falling back to local mode")
+                self.use_zenoh_leader = False
+
         timeout = 50  # 统一的超时时间（秒）
         start_time = time.perf_counter()
+
+        # Detect mode by checking if leader arm DATA is being sent
+        # In distributed mode, leader data comes from Zenoh, not local ZeroMQ
+        # In inference mode (dora_control_dataflow.yml), no leader arm is connected
+        # In teleoperation mode (dora_teleoperate_dataflow.yml), leader arm sends data
+        print("[SO101] Detecting available data streams...")
+        leader_arm_timeout = 3.0
+        leader_arm_start = time.perf_counter()
+        has_leader_arm_data = False
+
+        if self.use_zenoh_leader:
+            # In distributed mode, wait for Zenoh data
+            print("[SO101] Waiting for remote leader data via Zenoh...")
+            while time.perf_counter() - leader_arm_start < leader_arm_timeout:
+                if _zenoh_subscriber is not None and _zenoh_subscriber.get_leader_positions() is not None:
+                    has_leader_arm_data = True
+                    break
+                time.sleep(0.1)
+        else:
+            # Original local mode detection
+            while time.perf_counter() - leader_arm_start < leader_arm_timeout:
+                if any(any(name in key for key in recv_joint) for name in self.leader_arms):
+                    has_leader_arm_data = True
+                    break
+                time.sleep(0.1)
+
+        if has_leader_arm_data:
+            if self.use_zenoh_leader:
+                print("[SO101] Remote leader data detected via Zenoh - distributed teleoperation mode")
+            else:
+                print("[SO101] Leader arm data detected - teleoperation mode")
+        else:
+            print("[SO101] No leader arm data - inference mode (follower only)")
 
         # 定义所有需要等待的条件及其错误信息
         conditions = [
@@ -262,20 +580,24 @@ class SO101Manipulator:
             (
                 lambda: all(
                     any(name in key for key in recv_joint)
-                    for name in self.leader_arms
-                ),
-                lambda: [name for name in self.leader_arms if not any(name in key for key in recv_joint)],
-                "等待主臂关节角度超时"
-            ),
-            (
-                lambda: all(
-                    any(name in key for key in recv_joint)
                     for name in self.follower_arms
                 ),
                 lambda: [name for name in self.follower_arms if not any(name in key for key in recv_joint)],
                 "等待从臂关节角度超时"
             ),
         ]
+
+        # Only check for leader arm if leader arm data is being sent via local ZeroMQ
+        # In distributed mode (Zenoh), leader data comes from remote PC, not local ZeroMQ
+        if has_leader_arm_data and not self.use_zenoh_leader:
+            conditions.insert(1, (
+                lambda: all(
+                    any(name in key for key in recv_joint)
+                    for name in self.leader_arms
+                ),
+                lambda: [name for name in self.leader_arms if not any(name in key for key in recv_joint)],
+                "等待主臂关节角度超时"
+            ))
 
         # 跟踪每个条件是否已完成
         completed = [False] * len(conditions)
@@ -310,11 +632,15 @@ class SO101Manipulator:
                             completed[i] = True
                             continue
 
-                        # 计算已接收的项
-                        if i == 0:
+                        # 计算已接收的项 - use base_msg to determine type
+                        if "摄像头" in base_msg:
                             received = [name for name in self.cameras if name not in missing]
-                        else:
+                        elif "主臂" in base_msg:
+                            received = [name for name in self.leader_arms if name not in missing]
+                        elif "从臂" in base_msg:
                             received = [name for name in self.follower_arms if name not in missing]
+                        else:
+                            received = []
 
                         # 构造错误信息
                         msg = f"{base_msg}: 未收到 [{', '.join(missing)}]; 已收到 [{', '.join(received)}]"
@@ -323,6 +649,10 @@ class SO101Manipulator:
                 # 如果所有条件都已完成，break
                 if not failed_messages:
                     break
+                
+                # Debug info for keys present
+                if recv_joint:
+                    print(f"Debug - Current joint keys: {list(recv_joint.keys())}")
 
                 # 抛出超时异常
                 raise TimeoutError(f"连接超时，未满足的条件: {'; '.join(failed_messages)}")
@@ -333,26 +663,27 @@ class SO101Manipulator:
         # ===== 新增成功打印逻辑 =====
         success_messages = []
         # 摄像头连接状态
-        if conditions[0][0]():
-            cam_received = [name for name in self.cameras 
-                        if name in recv_images and name not in self.connect_excluded_cameras]
+        cam_received = [name for name in self.cameras
+                    if name in recv_images and name not in self.connect_excluded_cameras]
+        if cam_received:
             success_messages.append(f"摄像头: {', '.join(cam_received)}")
 
-        # 主臂数据状态
-        arm_data_types = ["主臂关节角度",]
-        for i, data_type in enumerate(arm_data_types, 1):
-            if conditions[i][0]():
-                arm_received = [name for name in self.leader_arms 
-                            if any(name in key for key in (recv_joint,)[i-1])]
-                success_messages.append(f"{data_type}: {', '.join(arm_received)}")
-        
+        # 主臂数据状态 (only in teleoperation mode)
+        if has_leader_arm_data:
+            if self.use_zenoh_leader:
+                # In distributed mode, leader data comes from Zenoh
+                success_messages.append(f"主臂关节角度: via Zenoh ({ZENOH_LEADER_ENDPOINT})")
+            else:
+                arm_received = [name for name in self.leader_arms
+                            if any(name in key for key in recv_joint)]
+                if arm_received:
+                    success_messages.append(f"主臂关节角度: {', '.join(arm_received)}")
+
         # 从臂数据状态
-        arm_data_types = ["从臂关节角度",]
-        for i, data_type in enumerate(arm_data_types, 1):
-            if conditions[i][0]():
-                arm_received = [name for name in self.follower_arms 
-                            if any(name in key for key in (recv_joint,)[i-1])]
-                success_messages.append(f"{data_type}: {', '.join(arm_received)}")
+        arm_received = [name for name in self.follower_arms
+                    if any(name in key for key in recv_joint)]
+        if arm_received:
+            success_messages.append(f"从臂关节角度: {', '.join(arm_received)}")
         
         # 打印成功连接信息
         print("\n[连接成功] 所有设备已就绪:")
@@ -377,7 +708,7 @@ class SO101Manipulator:
 
     def teleop_step(
         self, record_data=False, 
-    ) -> None | tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    ) -> None | tuple[dict[str, Any], dict[str, Any]]:
 
         if not self.is_connected:
             raise RobotDeviceNotConnectedError(
@@ -399,57 +730,97 @@ class SO101Manipulator:
                     byte_array[:6] = pose_read[:]
                     byte_array = np.round(byte_array, 3)
                     
-                    follower_joint[name] = torch.from_numpy(byte_array)
+                    follower_joint[name] = byte_array
 
                     self.logs[f"read_follower_{name}_joint_dt_s"] = time.perf_counter() - now
                     
         leader_joint = {}
-        for name in self.leader_arms:
-            for match_name in recv_joint:
-                if name in match_name:
-                    now = time.perf_counter()
-
-                    byte_array = np.zeros(6, dtype=np.float32)
-                    pose_read = recv_joint[match_name]
-
-                    byte_array[:6] = pose_read[:]
-                    byte_array = np.round(byte_array, 3)
-                    
-                    leader_joint[name] = torch.from_numpy(byte_array)
-
+        if self.use_zenoh_leader and _zenoh_subscriber is not None:
+            # Get leader positions from Zenoh (distributed mode)
+            # Note: Forwarding to follower is done immediately in _on_leader_joint callback
+            zenoh_positions = _zenoh_subscriber.get_leader_positions()
+            if zenoh_positions is not None:
+                now = time.perf_counter()
+                for name in self.leader_arms:
+                    # Use the Zenoh positions directly (already normalized)
+                    leader_joint[name] = np.round(zenoh_positions.copy(), 3)
                     self.logs[f"read_leader_{name}_joint_dt_s"] = time.perf_counter() - now
+        else:
+            # Original local mode: read from ZeroMQ
+            for name in self.leader_arms:
+                for match_name in recv_joint:
+                    if name in match_name:
+                        now = time.perf_counter()
+
+                        byte_array = np.zeros(6, dtype=np.float32)
+                        pose_read = recv_joint[match_name]
+
+                        byte_array[:6] = pose_read[:]
+                        byte_array = np.round(byte_array, 3)
+
+                        leader_joint[name] = byte_array
+
+                        self.logs[f"read_leader_{name}_joint_dt_s"] = time.perf_counter() - now
+
+        obs_dict, action_dict = {}, {}
 
         #记录当前关节角度
-        state = []
-        for name in self.follower_arms:
+        for name, arm in self.follower_arms.items():
             if name in follower_joint:
-                state.append(follower_joint[name])
-        state = torch.cat(state)
+                for motor, value in arm.motors.items():
+                    obs_dict[f"{name}_{motor}.pos"] = follower_joint[name][value[0]-1]
 
-        #将关节目标位置添加到 action 列表中
-        action = []
-        for name in self.leader_arms:
+        #将关节目标位置添加
+        for name, arm in self.leader_arms.items():
             if name in leader_joint:
-                action.append(leader_joint[name])
-        action = torch.cat(action)
+                for motor, value in arm.motors.items():
+                    action_dict[f"{name}_{motor}.pos"] = leader_joint[name][value[0]-1]
 
         # Capture images from cameras
         images = {}
         for name in self.cameras:
             now = time.perf_counter()
             images[name] = recv_images[name]
-            images[name] = torch.from_numpy(images[name])
             self.logs[f"read_camera_{name}_dt_s"] = time.perf_counter() - now
 
-        # Populate output dictionnaries and format to pytorch
-        obs_dict, action_dict = {}, {}
-        obs_dict["observation.state"] = state
-        action_dict["action"] = action
-        for name in self.cameras:
-            obs_dict[f"observation.images.{name}"] = images[name]
+        # for name in self.cameras:
+            obs_dict[f"{name}"] = images[name]
 
         # print("end teleoperate record")
         return obs_dict, action_dict
+    
+        # #记录当前关节角度
+        # state = []
+        # for name in self.follower_arms:
+        #     if name in follower_joint:
+        #         state.append(follower_joint[name])
+        # state = torch.cat(state)
+
+        # #将关节目标位置添加到 action 列表中
+        # action = []
+        # for name in self.leader_arms:
+        #     if name in leader_joint:
+        #         action.append(leader_joint[name])
+        # action = torch.cat(action)
+
+        # # Capture images from cameras
+        # images = {}
+        # for name in self.cameras:
+        #     now = time.perf_counter()
+        #     images[name] = recv_images[name]
+        #     # images[name] = torch.from_numpy(images[name])
+        #     self.logs[f"read_camera_{name}_dt_s"] = time.perf_counter() - now
+
+        # # Populate output dictionnaries and format to pytorch
+        # obs_dict, action_dict = {}, {}
+        # obs_dict["observation.state"] = state
+        # action_dict["action"] = action
+        # for name in self.cameras:
+        #     obs_dict[f"observation.images.{name}"] = images[name]
+
+        # # print("end teleoperate record")
+        # return obs_dict, action_dict
+
 
 
     # def capture_observation(self):
@@ -550,6 +921,26 @@ class SO101Manipulator:
     #         obs_dict[f"observation.images.{name}"] = images[name]
     #     return obs_dict
 
+    def send_action(self, action: dict[str, Any]):
+        """The provided action is expected to be a vector."""
+        if not self.is_connected:
+            raise RobotDeviceNotConnectedError(
+                "KochRobot is not connected. You need to run `robot.connect()`."
+            )
+
+        for name in self.leader_arms:
+            # Filter action keys that belong to this arm (keys are like "main_leader_joint_shoulder_pan.pos")
+            goal_joint = [ val for key, val in action.items() if name in key and ".pos" in key]
+
+            # Debug: warn if no action values found
+            if not goal_joint:
+                print(f"[SO101] WARNING: No action values found for arm '{name}'")
+                print(f"[SO101] Action keys: {list(action.keys())}")
+                continue
+
+            goal_joint_numpy = np.array([t for t in goal_joint], dtype=np.float32)
+
+            so101_zmq_send(f"action_joint_{name}", goal_joint_numpy, wait_time_s=0.01)
 
 
 
@@ -595,21 +986,45 @@ class SO101Manipulator:
     #     return torch.cat(action_sent)
 
     def disconnect(self):
+        global _zenoh_subscriber
+
         if not self.is_connected:
             raise RobotDeviceNotConnectedError(
                 "Aloha is not connected. You need to run `robot.connect()` before disconnecting."
             )
 
+        print("[SO101] Disconnecting robot...")
         self.is_connected = False
+
+        # Stop receiver threads
         global running_recv_image_server
         global running_recv_joint_server
         running_recv_image_server = False
         running_recv_joint_server = False
 
-        self.recv_image_thread.join()
-        self.recv_joint_thread.join()
-        
+        # Wait for threads to finish (with timeout)
+        if self.recv_image_thread.is_alive():
+            self.recv_image_thread.join(timeout=3.0)
+        if self.recv_joint_thread.is_alive():
+            self.recv_joint_thread.join(timeout=3.0)
+
+        # Clean up Zenoh subscriber if in distributed mode
+        if _zenoh_subscriber is not None:
+            _zenoh_subscriber.disconnect()
+            _zenoh_subscriber = None
+
+        # Clean up ZeroMQ sockets
+        _cleanup_zmq()
+
+        # Clear received data
+        recv_images.clear()
+        recv_joint.clear()
+
+        print("[SO101] Robot disconnected")
 
     def __del__(self):
         if getattr(self, "is_connected", False):
-            self.disconnect()
+            try:
+                self.disconnect()
+            except Exception as e:
+                print(f"[SO101] Error during cleanup: {e}")
